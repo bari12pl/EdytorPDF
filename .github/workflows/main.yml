@@ -1,0 +1,69 @@
+name: Zbuduj program
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Instalacja bibliotek
+        run: pip install -r requirements.txt
+
+      - name: Rozpoznawanie polskiego tekstu (Tesseract)
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest -Uri "https://github.com/tesseract-ocr/tessdata/raw/4.1.0/pol.traineddata" -OutFile pol.traineddata -MaximumRetryCount 4 -RetryIntervalSec 10
+          if ((Get-Item pol.traineddata).Length -lt 5MB) { throw "Nie pobrano pliku pol.traineddata" }
+
+      - name: Numer wersji (z pliku edytor.py)
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path edytor.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
+          Set-Content -Path wersja.txt -Value $v -Encoding ascii
+          "v=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Budowanie programu
+        run: pyinstaller --noconfirm --onedir --windowed --name Edytor_PDF --icon ikona.ico --add-data "wersja.txt;." --add-data "ikona.ico;." --add-data "pol.traineddata;." --collect-all tesserocr --collect-all pdf2docx --collect-data docx --hidden-import win32com.client --hidden-import pythoncom edytor.py
+
+      - name: Test gotowego programu
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist\Edytor_PDF\Edytor_PDF.exe" -ArgumentList "--test","$PWD\test.txt" -PassThru
+          if (-not $p.WaitForExit(400000)) { $p.Kill(); throw "Program nie odpowiada" }
+          if (Test-Path test.txt) { Get-Content test.txt -Encoding utf8 } else { throw "Program sie nie uruchomil" }
+          if (-not (Select-String -Path test.txt -Pattern '^OK' -Quiet)) { throw "Test nie przeszedl" }
+
+      - name: Budowanie instalatora
+        run: |
+          choco install innosetup -y --no-progress
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DWersja=${{ steps.ver.outputs.v }}" setup.iss
+
+      - name: Wersja bez instalacji
+        run: Compress-Archive -Path dist\Edytor_PDF -DestinationPath Edytor_PDF_bez_instalacji.zip
+
+      - name: Publikacja do pobrania
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.v }}
+          name: Edytor PDF ${{ steps.ver.outputs.v }}
+          make_latest: true
+          body: |
+            Edytor_PDF_Instalator.exe – instalacja z menu Start i skrótem na pulpicie (polecane).
+            Edytor_PDF_bez_instalacji.zip – rozpakuj i uruchom Edytor_PDF.exe.
+          files: |
+            Output/Edytor_PDF_Instalator.exe
+            Edytor_PDF_bez_instalacji.zip
