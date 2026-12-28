@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QColo
                                QVBoxLayout, QWidget)
 
 APP_NAME = "Edytor PDF"
-VERSION = "1.1"
+VERSION = "1.2"
 GITHUB_REPO = "bari12pl/EdytorPDF"
 CFG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "EdytorPDF")
 CFG_FILE = os.path.join(CFG_DIR, "ustawienia.json")
@@ -127,7 +127,7 @@ class Fonts:
         key = (fam, bool(bold))
         if key not in cls.cache:
             p = cls.path(fam, int(bool(bold)))
-            ff = fitz.Font(fontfile=p) if p else fitz.Font("helv")
+            ff = pdf_font(p)[0]
             fams = QFontDatabase.applicationFontFamilies(QFontDatabase.addApplicationFont(p)) if p else []
             q = QFont(fams[0] if fams else fam)
             q.setPixelSize(100)
@@ -137,6 +137,36 @@ class Fonts:
             asc = ff.ascender if 0.6 < ff.ascender < 1.1 else 0.9
             cls.cache[key] = (ff, q, asc)
         return cls.cache[key]
+
+
+PDF_FONTS = {}
+
+
+def pdf_font(path):
+    """Czcionka do zapisu i tabela zamiany znaków. W Arialu zwykła i twarda spacja (tak samo myślnik) to jeden
+    kształt, więc bez tego w PDF-ie lądowałyby niewidocznie inne znaki i nie działałoby wyszukiwanie."""
+    if path not in PDF_FONTS:
+        dup, font = {0xA0: 0x20, 0xAD: 0x2D}, None
+        try:
+            from fontTools.ttLib import TTFont
+            f = TTFont(path)
+            low = {}
+            for code, glyph in sorted(f.getBestCmap().items()):
+                if glyph in low:
+                    dup[code] = low[glyph]
+                else:
+                    low[glyph] = code
+            for t in f["cmap"].tables:
+                if t.isUnicode():
+                    for code in dup:
+                        t.cmap.pop(code, None)
+            b = io.BytesIO()
+            f.save(b)
+            font = fitz.Font(fontbuffer=b.getvalue())
+        except Exception:
+            pass
+        PDF_FONTS[path] = (font or (fitz.Font(fontfile=path) if path else fitz.Font("helv")), dup)
+    return PDF_FONTS[path]
 
 
 LH = 1.17      # odstęp między wierszami
@@ -180,7 +210,8 @@ def wrap(ff, text, size, width):
 def layout(it):
     """Zwraca (rozmiar, [(tekst, x, linia bazowa)]). Wspólne dla ekranu i zapisu."""
     ff, _, asc = Fonts.get(it["font"], it["bold"])
-    size, text, x, y, w, h = it["size"], it["text"], it["x"], it["y"], it["w"], it["h"]
+    text = it["text"].translate(pdf_font(Fonts.path(it["font"], int(bool(it["bold"]))))[1])
+    size, x, y, w, h = it["size"], it["x"], it["y"], it["w"], it["h"]
     if it["comb"]:
         pitch = it["comb"]
         size = min(size, pitch * 1.25)
@@ -635,6 +666,18 @@ def version_tuple(v):
         return ()
 
 
+def ssl_context():
+    """Certyfikaty Windows i aktualny zestaw z programu (stary certyfikat w Windowsie nie blokuje aktualizacji)."""
+    import ssl
+    ctx = ssl.create_default_context()
+    try:
+        import certifi
+        ctx.load_verify_locations(certifi.where())
+    except Exception:
+        pass
+    return ctx
+
+
 class UpdateChecker(QObject):
     found = Signal(dict)
     none = Signal(str)
@@ -646,7 +689,7 @@ class UpdateChecker(QObject):
                 req = urllib.request.Request(f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
                                              headers={"User-Agent": "EdytorPDF",
                                                       "Accept": "application/vnd.github+json"})
-                with urllib.request.urlopen(req, timeout=10) as r:
+                with urllib.request.urlopen(req, timeout=10, context=ssl_context()) as r:
                     data = json.loads(r.read().decode("utf-8"))
                 remote, local = version_tuple(data.get("tag_name", "")), version_tuple(app_version())
                 asset = next((a for a in data.get("assets", []) if a.get("name", "").endswith("Instalator.exe")), None)
@@ -673,7 +716,7 @@ def download_and_install(parent, info):
     dlg.setMinimumDuration(0)
     try:
         req = urllib.request.Request(info["url"], headers={"User-Agent": "EdytorPDF"})
-        with urllib.request.urlopen(req, timeout=30) as r, open(dest, "wb") as f:
+        with urllib.request.urlopen(req, timeout=30, context=ssl_context()) as r, open(dest, "wb") as f:
             total, got = int(r.headers.get("Content-Length") or info.get("size") or 0), 0
             while chunk := r.read(1 << 20):
                 f.write(chunk)
@@ -1584,13 +1627,21 @@ class Ocr:
         words = [w for w in words if w[1] > 20 and not (w[1] < 55 and not any(ch.isalnum() for ch in w[0]))]
         for w in words:
             w[2:7] = [v * k for v in w[2:7]]
+        clean_words(words)
         return {"words": words, "lines": lines, "rot": rot * 90, "w": W * k, "h": H * k,
                 "inv": cv2.invertAffineTransform(M) if ang else None, "k": k}
 
 
 def ff_arial():
-    p = Fonts.path("Arial", 0)
-    return fitz.Font(fontfile=p) if p else fitz.Font("helv")
+    return pdf_font(Fonts.path("Arial", 0))[0]
+
+
+def clean_words(words):
+    """Rozpoznane słowa ze zwykłymi znakami (spacja, myślnik), takimi jak w czcionce zapisu."""
+    m = pdf_font(Fonts.path("Arial", 0))[1]
+    for w in words:
+        w[0] = w[0].translate(m)
+    return words
 
 
 def redraw_page(out, o):
@@ -1606,7 +1657,10 @@ def redraw_page(out, o):
     side = [w for w in o["words"] if len(w[0]) > 2 and w[5] - w[3] > 1.5 * (w[4] - w[2])]
     for w in side:              # tekst pionowy
         z = min(40, max(4, (w[5] - w[3]) / max(.1, ff.text_length(w[0], 1))))
-        page.insert_text((w[4] - z * .2, w[5]), w[0], fontsize=z, rotate=90, fontname="A", fontfile=Fonts.path("Arial", 0))
+        at = fitz.Point(w[4] - z * .2, w[5])
+        tw = fitz.TextWriter(page.rect)
+        tw.append(at, w[0], font=ff, fontsize=z)
+        tw.write_text(page, morph=(at, fitz.Matrix(90)))
     for w in [w for w in o["words"] if w not in side]:
         hgt = max(4, w[5] - w[3])
         if last and last[-1][7] == w[7] and -2 <= w[2] - last[-1][4] < 1.6 * hgt + 3:
@@ -1649,6 +1703,9 @@ def prepare(doc, force, say, ocr_box):
     return fitz.open(stream=out.tobytes(garbage=1), filetype="pdf"), conf, len(todo)
 
 
+PLAIN = {0xA0: " ", 0xAD: "-"}        # twarda spacja i ukryty myślnik, częste w PDF-ach pisanych Arialem
+
+
 # ----- PDF → Word
 def tidy_docx(path):
     """Prawdziwe szerokości kolumn, wiersze rosnące razem z tekstem i całkowite wymiary."""
@@ -1679,6 +1736,9 @@ def tidy_docx(path):
                 c.set(qn("w:w"), str(round(wid[i])))
         for h in tb.iter(qn("w:trHeight")):
             h.set(qn("w:hRule"), "atLeast")
+    for t in d.element.body.iter(qn("w:t")):
+        if t.text:
+            t.text = t.text.translate(PLAIN)
     # dwie kolumny jako jedna sekcja ze zwykłym podziałem kolumny (działa tak samo w każdym programie)
     secs = list(d.element.body.iter(qn("w:sectPr")))
     for a, b in reversed(list(zip(secs, secs[1:]))):
@@ -1818,7 +1878,7 @@ def to_xlsx(doc, conf, path, say):
 
     for i, page in enumerate(doc):
         say(f"Szukam tabel, strona {i + 1} z {doc.page_count}", .9 + .1 * i / doc.page_count if conf else i / doc.page_count)
-        words = [w[:5] for w in page.get_text("words")]
+        words = [(*w[:4], w[4].translate(PLAIN)) for w in page.get_text("words")]
         if not words:
             continue
         bad = [((w[2] + w[4]) / 2, (w[3] + w[5]) / 2) for w in conf.get(i, [])
@@ -2029,7 +2089,7 @@ def convert_one(f, job, tmp, say, ocr_box):
         if n:
             note = (note + ". " if note else "") + "Skan: porównaj liczby z oryginałem"
     else:
-        s = "\n\n".join(pg.get_text(sort=True).strip() for pg in ready).strip()
+        s = "\n\n".join(pg.get_text(sort=True).strip() for pg in ready).strip().translate(PLAIN)
         if not s:
             raise ConvError("Nie znalazłem w tym pliku żadnego tekstu.")
         write_file(p, s.replace("\n", "\r\n").encode("utf-8-sig"))
@@ -3861,15 +3921,17 @@ def self_test(win, out):
     QApplication.processEvents()
     win.pages[0][0]["text"] = "Zażółć gęślą jaźń"
     win.view.place(0, QPointF(120, 195))
-    win.view.ed.insertPlainText("Łódź ŚĆ")
+    win.view.ed.insertPlainText("Łódź ŚĆ 58-500")
     win.view.commit()
     data = export_pdf(win.base, win.pages, win.images)
     t = fitz.open(stream=data, filetype="pdf")[0].get_text()
-    ok = "Zażółć gęślą jaźń" in t and "Łódź ŚĆ" in t and Fonts.path("Arial", 0) is not None
+    ok = "Zażółć gęślą jaźń" in t and "Łódź ŚĆ 58-500" in t and Fonts.path("Arial", 0) is not None
     conv = test_convert()
+    import certifi
+    conv["certyfikaty"] = os.path.exists(certifi.where()) and len(ssl_context().get_ca_certs()) > 50
     ok = ok and all(v is True for v in conv.values())
     with open(out, "w", encoding="utf-8") as f:
-        f.write(f"{'OK' if ok else 'BŁĄD'}\n{t}\n{len(data)} B\nczcionka: {Fonts.path('Arial', 0)}\n")
+        f.write(f"{'OK' if ok else 'BŁĄD'}\n{t}\n{ascii(t)}\n{len(data)} B\nczcionka: {Fonts.path('Arial', 0)}\n")
         f.write("".join(f"{k}: {v}\n" for k, v in conv.items()))
     return 0 if ok else 1
 

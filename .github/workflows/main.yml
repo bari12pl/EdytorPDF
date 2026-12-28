@@ -37,7 +37,7 @@ jobs:
           "v=$v" >> $env:GITHUB_OUTPUT
 
       - name: Budowanie programu
-        run: pyinstaller --noconfirm --onedir --windowed --name Edytor_PDF --icon ikona.ico --add-data "wersja.txt;." --add-data "ikona.ico;." --add-data "pol.traineddata;." --collect-all tesserocr --collect-all pdf2docx --collect-data docx --hidden-import win32com.client --hidden-import pythoncom edytor.py
+        run: pyinstaller --noconfirm --onedir --windowed --name Edytor_PDF --icon ikona.ico --add-data "wersja.txt;." --add-data "ikona.ico;." --add-data "pol.traineddata;." --collect-all tesserocr --collect-all pdf2docx --collect-data docx --collect-data certifi --collect-submodules fontTools.ttLib.tables --hidden-import win32com.client --hidden-import pythoncom edytor.py
 
       - name: Test gotowego programu
         shell: pwsh
