@@ -28,6 +28,15 @@ jobs:
           Invoke-WebRequest -Uri "https://github.com/tesseract-ocr/tessdata/raw/4.1.0/pol.traineddata" -OutFile pol.traineddata -MaximumRetryCount 4 -RetryIntervalSec 10
           if ((Get-Item pol.traineddata).Length -lt 5MB) { throw "Nie pobrano pliku pol.traineddata" }
 
+      - name: Polski słownik (SJP.PL)
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          foreach ($f in "pl_PL.aff","pl_PL.dic") {
+            Invoke-WebRequest -Uri "https://raw.githubusercontent.com/LibreOffice/dictionaries/79195b017e6d70151337856c59e7d13d311d6630/pl_PL/$f" -OutFile $f -MaximumRetryCount 4 -RetryIntervalSec 10
+            if ((Get-Item $f).Length -lt 100KB) { throw "Nie pobrano pliku $f" }
+          }
+
       - name: Numer wersji (z pliku edytor.py)
         id: ver
         shell: pwsh
@@ -37,7 +46,7 @@ jobs:
           "v=$v" >> $env:GITHUB_OUTPUT
 
       - name: Budowanie programu
-        run: pyinstaller --noconfirm --onedir --windowed --name Edytor_PDF --icon ikona.ico --add-data "wersja.txt;." --add-data "ikona.ico;." --add-data "pol.traineddata;." --collect-all tesserocr --collect-all pdf2docx --collect-data docx --collect-data certifi --collect-submodules fontTools.ttLib.tables --hidden-import win32com.client --hidden-import pythoncom edytor.py
+        run: pyinstaller --noconfirm --onedir --windowed --name Edytor_PDF --icon ikona.ico --add-data "wersja.txt;." --add-data "ikona.ico;." --add-data "pol.traineddata;." --add-data "pl_PL.aff;." --add-data "pl_PL.dic;." --collect-binaries hunspell --hidden-import hunspell --collect-all tesserocr --collect-all pdf2docx --collect-data docx --collect-data certifi --collect-submodules fontTools.ttLib.tables --hidden-import win32com.client --hidden-import pythoncom edytor.py
 
       - name: Test gotowego programu
         shell: pwsh

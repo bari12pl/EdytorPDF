@@ -22,7 +22,7 @@ from PIL import Image, ImageChops, ImageFilter, ImageOps
 from PySide6.QtCore import Qt, QObject, QPointF, QRectF, QSize, QTimer, Signal
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QFont, QFontDatabase, QFontMetricsF, QIcon, QImage,
                            QKeySequence, QPainter, QPalette, QPen, QPixmap, QTextCursor, QPageSize, QPageLayout,
-                           QTextOption)
+                           QTextOption, QSyntaxHighlighter, QTextCharFormat)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QColorDialog, QComboBox, QDialog,
                                QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFrame, QGraphicsItem, QGraphicsScene,
                                QGraphicsView, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget,
@@ -31,12 +31,14 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QColo
                                QVBoxLayout, QWidget)
 
 APP_NAME = "Edytor PDF"
-VERSION = "1.4"
+VERSION = "1.5"
 GITHUB_REPO = "bari12pl/EdytorPDF"
 CFG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "EdytorPDF")
 CFG_FILE = os.path.join(CFG_DIR, "ustawienia.json")
 TPL_DIR = os.path.join(CFG_DIR, "szablony")
 SIG_DIR = os.path.join(CFG_DIR, "podpisy")
+ORIG_DIR = os.path.join(CFG_DIR, "oryginaly")       # kopie plików sprzed pierwszego nadpisania
+WORDS_FILE = os.path.join(CFG_DIR, "slownik.txt")
 MEM_DIR = os.path.join(CFG_DIR, "zapisane")          # wpisy zapisanych PDF-ów, tylko na tym komputerze
 IMG_EXT = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp")
 DRAFT_EXT = ".epdf"
@@ -429,7 +431,7 @@ def import_pdf(data, password=None):
         warn.append("Plik był lekko uszkodzony i został naprawiony przy otwieraniu.")
     if doc.get_sigflags() == 3:
         warn.append("Ten dokument ma podpis elektroniczny. Po zapisaniu zmian w nowym pliku ten podpis przestanie "
-                    "być ważny. Oryginał zostaje bez zmian.")
+                    "być ważny, dlatego program zapisze go jako nowy plik.")
     xfa = doc.xref_get_key(doc.pdf_catalog(), "AcroForm/XFA")[0] != "null"
     trimmed = [t for t in (trim_page(doc, p) for p in doc) if t]
     if trimmed:
@@ -658,6 +660,112 @@ def wipe_area(page, rect):
     page.add_redact_annot(fitz.Rect(rect), fill=(1, 1, 1), cross_out=False)
     page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS, graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
                           text=fitz.PDF_REDACT_TEXT_REMOVE)
+
+
+# ---------------------------------------------------------------- pisownia
+class Speller:
+    """Polska pisownia bez internetu (Hunspell ze słownikiem SJP.PL)."""
+    WORD = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)*")
+    SKIP = re.compile(r"\d|@|/{2}|www\.|\w\.\w|_")
+
+    def __init__(self):
+        self.on, self.h, self.tried, self.cache, self.extra = True, None, False, {}, set()
+        self.own = set()
+        try:
+            with open(WORDS_FILE, encoding="utf-8") as f:
+                self.own = {w.strip() for w in f if w.strip()}
+        except OSError:
+            pass
+
+    def ready(self):
+        if not self.tried:
+            self.tried = True
+            for d in (getattr(sys, "_MEIPASS", ""), os.path.dirname(os.path.abspath(__file__)), "/tmp/sp/ldic/pl_PL"):
+                if d and os.path.exists(os.path.join(d, "pl_PL.dic")):
+                    try:
+                        from hunspell import Hunspell
+                        self.h = Hunspell("pl_PL", hunspell_data_dir=d)
+                    except Exception:
+                        pass
+                    break
+        return self.h is not None
+
+    def good(self, w):
+        if w not in self.cache:
+            low = {x.lower() for x in self.own | self.extra}
+            self.cache[w] = len(w) < 2 or w.lower() in low or w.isupper() and len(w) <= 6 or \
+                self.h.spell(w) or self.h.spell(w + ".")
+        return self.cache[w]
+
+    def bad(self, text):
+        """Pozycje błędnych słów: [(początek, koniec)]. Numery, adresy i kody pomija."""
+        if not self.on or not self.ready():
+            return []
+        out = []
+        for t in re.finditer(r"\S+", text):
+            if not self.SKIP.search(t.group()):
+                out += [(t.start() + m.start(), t.start() + m.end()) for m in self.WORD.finditer(t.group())
+                        if not self.good(m.group())]
+        return out
+
+    def suggest(self, w):
+        plain = lambda x: x.lower().translate(str.maketrans("ąćęłńóśźż", "acelnoszz"))
+        res = [x for x in self.h.suggest(w) if "-" not in x or "-" in w]
+        res.sort(key=lambda x: (plain(x) != plain(w), " " in x))        # najpierw brakujące polskie znaki
+        return res[:6]
+
+    def store(self, words):
+        self.own = {w for w in words if w}
+        self.cache.clear()
+        os.makedirs(CFG_DIR, exist_ok=True)
+        write_file(WORDS_FILE, "\n".join(sorted(self.own, key=str.lower)).encode("utf-8"))
+
+
+SPELL = Speller()
+
+
+def spell_menu(m, word, replace, refresh):
+    """Podpowiedzi do błędnego słowa na górze menu."""
+    first = m.actions()[0] if m.actions() else None
+    acts = []
+    for x in SPELL.suggest(word):
+        a = QAction(x, m)
+        f = a.font()
+        f.setBold(True)
+        a.setFont(f)
+        a.triggered.connect(lambda _=0, x=x: replace(x))
+        acts.append(a)
+    if not acts:
+        a = QAction("(brak podpowiedzi)", m)
+        a.setEnabled(False)
+        acts.append(a)
+    a = QAction(f"Dodaj „{word}” do słownika", m)
+    a.triggered.connect(lambda: (SPELL.store(SPELL.own | {word}), refresh()))
+    acts.append(a)
+    sep = QAction(m)
+    sep.setSeparator(True)
+    acts.append(sep)
+    for a in acts:
+        m.insertAction(first, a)
+
+
+class SpellMarks(QSyntaxHighlighter):
+    def __init__(self, ed):
+        super().__init__(ed.document())
+        self.ed = ed
+        self.fmt = QTextCharFormat()
+        self.fmt.setUnderlineStyle(QTextCharFormat.WaveUnderline)
+        self.fmt.setUnderlineColor(QColor("#e02020"))
+
+    def highlightBlock(self, text):
+        it = self.ed.view.edit_item
+        if it is None or it["comb"]:
+            return
+        c = self.ed.textCursor()
+        at = c.position() - self.currentBlock().position() if self.ed.typing else -1
+        for a, b in SPELL.bad(text):
+            if b != at:                 # słowo w trakcie pisania jeszcze nie jest błędem
+                self.setFormat(a, b - a, self.fmt)
 
 
 # ---------------------------------------------------------------- pamięć wpisów zapisanych PDF-ów
@@ -964,7 +1072,40 @@ class Editor(QTextEdit):
         self.document().setDocumentMargin(0)
         self.setStyleSheet("QTextEdit{background:#fffbe0;color:#000;selection-background-color:#3b6ea5;"
                            "selection-color:#fff;padding:0;border:0}")
+        self.typing = False
+        self.marks = SpellMarks(self)
+        self.cursorPositionChanged.connect(self.moved)
         self.hide()
+
+    def moved(self):
+        if not self.typing and self.view.edit_item is not None:
+            return
+        # kursor wyszedł ze słowa: teraz można je ocenić
+        QTimer.singleShot(0, self.settle)
+
+    def settle(self):
+        c = self.textCursor()
+        t = self.toPlainText()
+        p = c.position()
+        if self.typing and not (p and p <= len(t) and (t[p - 1].isalpha() or t[p - 1] in "'’")):
+            self.typing = False
+            self.marks.rehighlight()
+
+    def contextMenuEvent(self, e):
+        m = self.createStandardContextMenu()
+        self.typing = False
+        t, p = self.toPlainText(), self.cursorForPosition(e.pos()).position()
+        hit = next(((a, b) for a, b in SPELL.bad(t) if a <= p <= b), None) if not (self.view.edit_item or {}).get("comb") else None
+        if hit:
+            def put(x):
+                c = self.textCursor()
+                c.setPosition(hit[0])
+                c.setPosition(hit[1], QTextCursor.KeepAnchor)
+                c.insertText(x)
+                self.setTextCursor(c)
+            spell_menu(m, t[hit[0]:hit[1]], put, self.marks.rehighlight)
+        m.exec(e.globalPos())
+        self.setFocus()
 
     def keyPressEvent(self, e):
         k, it = e.key(), self.view.edit_item
@@ -978,6 +1119,11 @@ class Editor(QTextEdit):
             else:
                 self.view.commit()
         else:
+            if e.text().isalpha():
+                self.typing = True
+            elif k in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down, Qt.Key_Home, Qt.Key_End):
+                self.typing = False
+                self.marks.rehighlight()
             super().keyPressEvent(e)
 
     def focusNextPrevChild(self, nxt):
@@ -1103,6 +1249,15 @@ class PdfView(QGraphicsView):
                     p.scale(size / 100, size / 100)
                     p.drawText(QPointF(0, 0), s)
                     p.restore()
+                if not it["comb"] and not it.get("ro"):
+                    ff = Fonts.get(it["font"], it["bold"])[0]
+                    p.setPen(QPen(QColor("#e02020"), max(.6, 1.5 / self.zoom)))
+                    for s, x, b in lines:
+                        for a, c in SPELL.bad(s):
+                            x0, x1 = x + ff.text_length(s[:a], size), x + ff.text_length(s[:c], size)
+                            n = max(2, int((x1 - x0) / 1.8))
+                            p.drawPolyline([QPointF(x0 + (x1 - x0) * k / n, b + size * .25 + (k % 2) * 1.4)
+                                            for k in range(n + 1)])
         elif it["k"] == "mark":
             if it["on"]:
                 p.setPen(QPen(QColor(it["color"]), max(.7, it["w"] * .12), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
@@ -1222,6 +1377,7 @@ class PdfView(QGraphicsView):
             return
         self.edit_before = before or self.win.snap()
         self.edit_item, self.edit_page = it, page
+        self.ed.typing = False
         self.win.select(it)
         self.ed.blockSignals(True)
         self.ed.setPlainText(it["text"])
@@ -1231,6 +1387,7 @@ class PdfView(QGraphicsView):
         if select_all:
             self.ed.selectAll()
         self.place_editor()
+        self.ed.marks.rehighlight()
         self.ed.show()
         self.ed.setFocus()
         self.viewport().update()
@@ -1479,6 +1636,17 @@ class PdfView(QGraphicsView):
         self.win.select(it)
         m = QMenu(self)
         if it["k"] == "text":
+            size, lines = layout(it)
+            ff = Fonts.get(it["font"], it["bold"])[0]
+            for s, x, b in lines if not it["comb"] else []:
+                for a, c in SPELL.bad(s):
+                    if b - size <= lp.y() <= b + size * .3 and \
+                            x + ff.text_length(s[:a], size) <= lp.x() <= x + ff.text_length(s[:c], size):
+                        w = s[a:c]
+
+                        def put(y, w=w):
+                            self.win.set_text(it, re.sub(r"(?<!\w)" + re.escape(w) + r"(?!\w)", y.replace("\\", ""), it["text"]))
+                        spell_menu(m, w, put, self.viewport().update)
             m.addAction("Popraw tekst", lambda: self.start_edit(page, it))
             m.addAction("Kopiuj", lambda: QApplication.clipboard().setText(it["text"]))
             if self.movable(it):
@@ -3053,6 +3221,10 @@ class MainWindow(QMainWindow):
         self.updater = UpdateChecker(self)
         self.updater.found.connect(self.update_found)
         self.updater.none.connect(lambda m: QMessageBox.information(self, APP_NAME, m))
+        SPELL.on = self.cfg.get("pisownia", True)
+        self.spell_names()
+        self.written = set()
+        self.signed = False
         g = self.cfg.get("okno")
         if g:
             from PySide6.QtCore import QByteArray
@@ -3106,10 +3278,11 @@ class MainWindow(QMainWindow):
         tb.setContextMenuPolicy(Qt.PreventContextMenu)
         self.addToolBar(tb)
         self.a_open = self.act("Otwórz", self.open_dialog, "Ctrl+O", "Otwórz PDF, zdjęcie druku albo wersję roboczą")
-        self.a_save = self.act("Zapisz PDF", self.save, "Ctrl+S", "Zapisz gotowy PDF jako nowy plik")
+        self.a_save = self.act("Zapisz", self.save, "Ctrl+S", "Zapisz zmiany w otwartym pliku")
+        self.a_saveas = self.act("Zapisz jako", lambda: self.save(True), "Ctrl+Shift+S", "Zapisz jako nowy plik")
         self.a_print = self.act("Drukuj", self.print_doc, "Ctrl+P")
         self.a_conv = self.act("Konwertuj", self.convert, "Ctrl+K", "Zamień PDF na Worda, Excela, zdjęcia i odwrotnie")
-        tb.addActions([self.a_open, self.a_save, self.a_print, self.a_conv])
+        tb.addActions([self.a_open, self.a_save, self.a_saveas, self.a_print, self.a_conv])
         tb.addSeparator()
         grp = QActionGroup(self)
         self.tools = {}
@@ -3147,7 +3320,6 @@ class MainWindow(QMainWindow):
         tb.addWidget(self.menu_button("Więcej", "Wersja robocza, pomoc, aktualizacje", self.fill_more))
         self.act("Usuń", self.delete_sel)
         self.a_dup = self.act("Powiel", self.duplicate, "Ctrl+D")
-        self.act("Zapisz jako", lambda: self.save(True), "Ctrl+Shift+S")
 
         # pasek czcionki
         self.addToolBarBreak()
@@ -3267,7 +3439,7 @@ class MainWindow(QMainWindow):
 
     def refresh_ui(self):
         on = self.doc is not None
-        for w in (self.a_save, self.a_print, self.a_date, self.b_sig, self.b_dat, self.b_pg, *self.tools.values()):
+        for w in (self.a_save, self.a_saveas, self.a_print, self.a_date, self.b_sig, self.b_dat, self.b_pg, *self.tools.values()):
             w.setEnabled(on)
         self.pb.setVisible(on)
         self.a_undo.setEnabled(on and bool(self.undo_st))
@@ -3667,6 +3839,7 @@ class MainWindow(QMainWindow):
         d = DataDialog(self, self.cfg["dane"])
         if d.exec():
             self.cfg["dane"] = d.rows()
+            self.spell_names()
             save_cfg(self.cfg)
 
     def signatures(self):
@@ -3844,6 +4017,18 @@ class MainWindow(QMainWindow):
         a.setEnabled(self.doc is not None)
         a = m.addAction("Zamknij dokument", self.close_doc)
         a.setEnabled(self.doc is not None)
+        a = m.addAction("Sprawdzaj pisownię")
+        a.setCheckable(True)
+        a.setChecked(SPELL.on)
+        a.toggled.connect(self.set_spell)
+        m.addAction("Moje słowa w słowniku…", lambda: self.guard(self.edit_words))
+        m.addSeparator()
+        if self.originals():
+            o = m.addMenu("Oryginały sprzed nadpisania")
+            for p, name, day in self.originals()[:20]:
+                o.addAction(f"{name}  ({day})".replace("&", "&&"), lambda p=p, name=name: self.guard(lambda: self.take_original(p, name)))
+            o.addSeparator()
+            o.addAction("Usuń wszystkie kopie…", self.drop_originals)
         a = m.addAction("Pamiętaj wpisy zapisanych PDF-ów")
         a.setToolTip("Wtedy zapisany PDF można otworzyć i dalej poprawiać. Wpisy są tylko na tym komputerze.")
         a.setCheckable(True)
@@ -3861,7 +4046,8 @@ class MainWindow(QMainWindow):
         m.addAction("O programie", lambda: QMessageBox.about(
             self, APP_NAME, f"<b>{APP_NAME} {app_version()}</b><br><br>Wypełnianie druków PDF i konwersja plików.<br>"
             "Działa bez internetu, dokumenty nie opuszczają komputera.<br><br>"
-            "Korzysta z PyMuPDF (AGPL), Qt (LGPL), Tesseract, pdf2docx, OpenCV, openpyxl i Pillow."))
+            "Korzysta z PyMuPDF (AGPL), Qt (LGPL), Tesseract, pdf2docx, OpenCV, openpyxl, Pillow i Hunspell "
+            "ze słownikiem SJP.PL."))
 
     def show_help(self):
         QMessageBox.information(self, "Jak tego używać", (
@@ -3876,8 +4062,10 @@ class MainWindow(QMainWindow):
             "zawsze porównaj z oryginałem.<br><br>"
             "<b>Zaznacz.</b> Przeciągnij po tekście z PDF-a: Ctrl+C kopiuje, Delete usuwa z pliku, dwuklik poprawia. "
             "Na skanie zaznacz prostokąt.<br><br>"
-            "<b>Zapis.</b> Gotowy PDF to zawsze nowy plik. Na tym komputerze możesz go potem otworzyć i dalej zmieniać "
-            "wpisy. Żeby dokończyć na innym komputerze, użyj Więcej → Zapisz wersję roboczą."))
+            "<b>Pisownia.</b> Czerwone podkreślenie to możliwy błąd. Prawy przycisk pokazuje podpowiedzi.<br><br>"
+            "<b>Zapis.</b> „Zapisz” zapisuje w otwartym pliku, „Zapisz jako” tworzy nowy. Przed pierwszym nadpisaniem kopia "
+            "oryginału trafia do Więcej → Oryginały sprzed nadpisania. Na tym komputerze zapisany plik możesz otworzyć i "
+            "dalej zmieniać wpisy. Na inny komputer przenieś wersję roboczą (Więcej)."))
 
     # ----- konwerter
     def convert(self, paths=()):
@@ -3941,6 +4129,7 @@ class MainWindow(QMainWindow):
                         self.set_document(base, d["pages"], d["images"], os.path.basename(path), d.get("src_path", ""),
                                           d.get("src", ""))
                         self.out_path, self.mem_key = path, mem
+                        self.disk_sha = os.path.basename(mem)[:40]
                         self.remember(path)
                         self.statusBar().showMessage("To Twój zapisany druk: wpisy można dalej poprawiać. "
                                                      "Ctrl+S zapisze zmiany w tym samym pliku.", 10000)
@@ -3975,6 +4164,9 @@ class MainWindow(QMainWindow):
             except Exception:
                 continue
         self.set_document(base, pages, {}, os.path.basename(path), path, sha, enc)
+        if path.lower().endswith(".pdf"):
+            self.out_path, self.disk_sha = path, sha
+        self.signed = any("podpis elektroniczny" in x for x in warn)
         if warn:
             QMessageBox.information(self, APP_NAME, "\n\n".join(warn))
 
@@ -3992,6 +4184,7 @@ class MainWindow(QMainWindow):
         self.doc = fitz.open(stream=base, filetype="pdf")
         self.title, self.src_path, self.src_sha = title, path, sha
         self.out_path, self.draft_path, self.tpl_name, self.mem_key = "", "", "", ""
+        self.disk_sha, self.signed = "", False
         self.sel, self.layout_mode, self.undo_st, self.redo_st = None, False, [], []
         self.saved_state = self.snap()
         self.view.fit = True
@@ -4046,7 +4239,7 @@ class MainWindow(QMainWindow):
         if not self.dirty():
             return True
         b = QMessageBox(QMessageBox.Question, APP_NAME, "Masz niezapisane wpisy. Co z nimi zrobić?", parent=self)
-        s = b.addButton("Zapisz PDF", QMessageBox.AcceptRole)
+        s = b.addButton("Zapisz", QMessageBox.AcceptRole)
         d = b.addButton("Nie zapisuj", QMessageBox.DestructiveRole)
         b.addButton("Wróć do druku", QMessageBox.RejectRole)
         b.exec()
@@ -4165,34 +4358,55 @@ class MainWindow(QMainWindow):
             return
         self.view.commit()
         path = self.out_path
-        if ask or not path:
-            folder = os.path.dirname(self.src_path) if self.src_path else self.cfg.get("folder", "")
+        norm = lambda q: os.path.normcase(os.path.abspath(q))
+        if ask or not path or self.signed and self.src_path and norm(path) == norm(self.src_path):
+            folder = os.path.dirname(path or self.src_path) or self.cfg.get("folder", "")
             stem = re.sub(r"_wypełniony(_\d+)?$", "", os.path.splitext(self.title)[0])
             sug, n = os.path.join(folder, f"{stem}_wypełniony.pdf"), 2
             while os.path.exists(sug):
                 sug = os.path.join(folder, f"{stem}_wypełniony_{n}.pdf")
                 n += 1
-            path, _ = QFileDialog.getSaveFileName(self, "Zapisz gotowy PDF", sug, "PDF (*.pdf)")
+            path, _ = QFileDialog.getSaveFileName(self, "Zapisz jako", sug, "PDF (*.pdf)")
             if not path:
                 return
             if not path.lower().endswith(".pdf"):
                 path += ".pdf"
-            if self.is_source(path):
+                if os.path.exists(path) and not self.ask(f"Plik „{os.path.basename(path)}” już istnieje. Zastąpić go?", "Zastąp"):
+                    return
+            if self.signed and self.src_path and norm(path) == norm(self.src_path):
+                QMessageBox.information(self, APP_NAME, "Oryginał ma podpis elektroniczny, który po zmianach przestałby być "
+                                        "ważny. Podaj inną nazwę.")
                 return
-        same = path == self.out_path
+        same = bool(self.out_path) and norm(path) == norm(self.out_path)
+        first = False
         try:
+            if os.path.exists(path):
+                if same and self.disk_sha:
+                    with open(path, "rb") as f:
+                        if hashlib.sha1(f.read()).hexdigest() != self.disk_sha and not self.ask(
+                                "Ten plik zmienił się od otwarcia, np. zapisał go inny program. Nadpisać go?", "Nadpisz"):
+                            return
+                n = len(self.originals())
+                self.keep_original(path)
+                first = len(self.originals()) > n
             data = export_pdf(self.base, self.pages, self.images, self.enc)
             write_file(path, data)
         except PermissionError:
-            QMessageBox.warning(self, APP_NAME, "Nie mogę zapisać tego pliku. Pewnie jest otwarty w innym programie. "
-                                "Zamknij go tam albo zapisz pod inną nazwą (Ctrl+Shift+S).")
+            QMessageBox.warning(self, APP_NAME, "Nie mogę zapisać tego pliku. Pewnie jest otwarty w innym programie albo "
+                                "tylko do odczytu. Zamknij go tam lub użyj „Zapisz jako”.")
             return
         self.out_path = path
+        self.disk_sha = hashlib.sha1(data).hexdigest()
+        self.written.add(self.disk_sha)
+        self.title = os.path.basename(path)
         self.saved_state = self.snap()
         self.keep_entries(data, same)
+        self.remember(path)
         self.refresh_ui()
         extra = "  Zachowuje zabezpieczenie oryginału." if self.enc else ""
-        self.statusBar().showMessage(f"Zapisano: {path}{extra}", 8000)
+        if first:
+            extra += "  Poprzednia wersja: Więcej → Oryginały sprzed nadpisania."
+        self.statusBar().showMessage(f"Zapisano: {path}{extra}", 10000)
 
     def keep_entries(self, data, same):
         """Zapamiętuje wpisy na tym komputerze, żeby zapisany PDF dało się dalej poprawiać. W PDF-ie nic nie ukrywa."""
@@ -4209,6 +4423,72 @@ class MainWindow(QMainWindow):
             mem_trim()
         except OSError:
             self.log_error()
+
+    # ----- pisownia
+    def set_spell(self, on):
+        SPELL.on = on
+        self.cfg["pisownia"] = on
+        save_cfg(self.cfg)
+        self.view.ed.marks.rehighlight()
+        self.view.viewport().update()
+
+    def edit_words(self):
+        t, ok = QInputDialog.getMultiLineText(self, "Moje słowa", "Słowa, których program nie podkreśla (jedno w wierszu):",
+                                              "\n".join(sorted(SPELL.own, key=str.lower)))
+        if ok:
+            SPELL.store({w.strip() for w in t.splitlines()})
+            self.view.viewport().update()
+
+    def spell_names(self):
+        """Słowa z „Moje dane” są z założenia poprawne."""
+        SPELL.extra = {w for r in self.cfg["dane"] for w in Speller.WORD.findall(r[1])}
+        SPELL.cache.clear()
+
+    # ----- kopie oryginałów
+    def originals(self):
+        out = []
+        try:
+            for f in os.listdir(ORIG_DIR):
+                p = os.path.join(ORIG_DIR, f)
+                m = re.fullmatch(r"[0-9a-f]{40} (.+)", f)
+                if m:
+                    out.append((os.path.getmtime(p), p, m.group(1)))
+        except OSError:
+            pass
+        return [(p, n, datetime.datetime.fromtimestamp(t).strftime("%d.%m.%Y %H:%M")) for t, p, n in sorted(out, reverse=True)]
+
+    def keep_original(self, path):
+        """Przed pierwszym nadpisaniem odkłada kopię pliku. Bez udanej kopii nie nadpisuje."""
+        with open(path, "rb") as f:
+            data = f.read()
+        if os.path.exists(mem_path(data)) or hashlib.sha1(data).hexdigest() in self.written:
+            return              # to już nasz zapis, a nie oryginał
+        os.makedirs(ORIG_DIR, exist_ok=True)
+        sha = hashlib.sha1(data).hexdigest()
+        if not any(f.startswith(sha) for f in os.listdir(ORIG_DIR)):
+            write_file(os.path.join(ORIG_DIR, f"{sha} {os.path.basename(path)[-120:]}"), data)
+        for p, _, _ in self.originals()[200:]:
+            os.remove(p)
+
+    def take_original(self, p, name):
+        stem, ext = os.path.splitext(name)
+        d, _ = QFileDialog.getSaveFileName(self, "Zapisz oryginał jako",
+                                           os.path.join(self.cfg.get("folder", ""), f"{stem}_oryginał{ext}"), "PDF (*.pdf)")
+        if d:
+            if self.doc and self.out_path and os.path.normcase(os.path.abspath(d)) == os.path.normcase(os.path.abspath(self.out_path)):
+                QMessageBox.information(self, APP_NAME, "Ten plik masz teraz otwarty. Podaj inną nazwę.")
+                return
+            with open(p, "rb") as f:
+                write_file(d, f.read())
+            self.statusBar().showMessage(f"Zapisano oryginał: {d}", 8000)
+
+    def drop_originals(self):
+        if self.ask("Usunąć wszystkie kopie oryginałów? Nadpisanych plików nie da się już potem przywrócić.", "Usuń"):
+            for p, _, _ in self.originals():
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
 
     def forget_entries(self):
         n = len(mem_files())
@@ -4478,6 +4758,7 @@ def self_test(win, out):
     edit_ok = "Poprawiono żółć" in t2 and "58-500" not in t2 and "Zażółć gęślą jaźń" in t2
     shutil.rmtree(td, ignore_errors=True)
     conv = test_convert()
+    conv["pisownia"] = SPELL.bad("złącze zlacze 58-500") == [(7, 13)] and SPELL.suggest("zlacze")[:1] == ["złącze"] or "nie działa"
     conv["poprawianie"] = edit_ok or ascii(t2)
     import certifi
     conv["certyfikaty"] = os.path.exists(certifi.where()) and len(ssl_context().get_ca_certs()) > 50
