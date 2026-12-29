@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QColo
                                QVBoxLayout, QWidget)
 
 APP_NAME = "Edytor PDF"
-VERSION = "1.5"
+VERSION = "1.6"
 GITHUB_REPO = "bari12pl/EdytorPDF"
 CFG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "EdytorPDF")
 CFG_FILE = os.path.join(CFG_DIR, "ustawienia.json")
@@ -663,14 +663,136 @@ def wipe_area(page, rect):
 
 
 # ---------------------------------------------------------------- pisownia
+class PolishDict:
+    """Czyta słownik SJP.PL (format Hunspell) bez dodatkowych bibliotek, więc działa tak samo na każdym komputerze."""
+    PLAIN = str.maketrans("ąćęłńóśźż", "acelnoszz")
+    ALT = {"a": "ą", "c": "ć", "e": "ę", "l": "ł", "n": "ń", "o": "ó", "s": "ś", "z": "żź",
+           "ą": "a", "ć": "c", "ę": "e", "ł": "l", "ń": "n", "ó": "ou", "ś": "s", "ź": "zż", "ż": "zź", "u": "ó"}
+    LETTERS = "aąbcćdeęfghijklłmnńoóprsśtuwyzźż"
+
+    def __init__(self, folder):
+        self.end, self.pre, self.rep = {}, [], []
+        with open(os.path.join(folder, "pl_PL.aff"), encoding="iso8859-2") as f:
+            for ln in f:
+                p = ln.split()
+                if len(p) >= 5 and p[0] in ("SFX", "PFX"):
+                    strip, add = p[2].replace("0", ""), p[3].split("/")[0].replace("0", "")
+                    if p[0] == "PFX":
+                        self.pre.append((p[1], strip, add))
+                    else:
+                        c = None if p[4] == "." or strip.endswith(p[4]) else re.compile(p[4] + "$")
+                        self.end.setdefault(add, []).append((p[1], strip, c))
+                elif len(p) == 3 and p[0] == "REP":
+                    self.rep.append((p[1], p[2]))
+        self.longest = max(map(len, self.end))
+        self.stems = {}
+        with open(os.path.join(folder, "pl_PL.dic"), encoding="iso8859-2") as f:
+            next(f)
+            for ln in f:
+                w, _, fl = ln.rstrip("\r\n").partition("/")
+                self.stems[w] = self.stems[w] + fl if w in self.stems else fl
+
+    def form(self, w, need=""):
+        fl = self.stems.get(w)
+        if fl is not None and (not need or need in fl):
+            return True
+        for k in range(min(self.longest, len(w) - 1) + 1):
+            for flag, strip, cond in self.end.get(w[len(w) - k:], ()):
+                stem = w[:len(w) - k] + strip
+                fl = self.stems.get(stem)
+                if fl and flag in fl and (not need or need in fl) and (cond is None or cond.search(stem)):
+                    return True
+        if not need:
+            for flag, strip, add in self.pre:
+                if w.startswith(add) and len(w) > len(add) and self.form(strip + w[len(add):], flag):
+                    return True
+        return False
+
+    def spell(self, w):
+        if self.form(w):
+            return True
+        if w[:1].isupper():
+            low = w.lower()
+            if w == low[:1].upper() + low[1:]:
+                return self.form(low)
+            if w.isupper():
+                return self.form(low) or self.form(low[:1].upper() + low[1:])
+        return False
+
+    def accents(self, w, limit):
+        """Wszystkie warianty z polskimi znakami, od najmniejszej liczby zmian."""
+        out, seen = [w], {w}
+        for x in out:
+            for i, c in enumerate(x):
+                if x[i] == w[i]:
+                    for a in self.ALT.get(c, ""):
+                        y = x[:i] + a + x[i + 1:]
+                        if y not in seen:
+                            seen.add(y)
+                            out.append(y)
+                            if len(out) >= limit:
+                                return out
+        return out
+
+    def edits(self, w):
+        n = len(w)
+        for i in range(n - 1):
+            yield w[:i] + w[i + 1] + w[i] + w[i + 2:]
+        for i in range(n):
+            yield w[:i] + w[i + 1:]
+        for i in range(n + 1):
+            for c in self.LETTERS:
+                yield w[:i] + c + w[i:]
+        for i in range(n):
+            for c in self.LETTERS:
+                yield w[:i] + c + w[i + 1:]
+
+    def suggest(self, word):
+        import time
+        stop = time.monotonic() + .6
+        low, res = word.lower(), []
+        cap = (lambda x: x.upper()) if word.isupper() and len(word) > 1 else \
+              (lambda x: x[:1].upper() + x[1:]) if word[:1].isupper() else (lambda x: x)
+
+        def take(xs, most=99):
+            for x in xs:
+                if len(res) >= most or time.monotonic() > stop:
+                    return
+                if x != low and x not in seen and x:
+                    seen.add(x)
+                    if self.spell(x):
+                        res.append(x)
+                    elif self.form(x[:1].upper() + x[1:]):          # nazwa własna wpisana małą literą
+                        res.append(x[:1].upper() + x[1:])
+        seen = set()
+        if self.form(low[:1].upper() + low[1:]):
+            res.append(low[:1].upper() + low[1:])
+        diff = lambda x: sum(a != b for a, b in zip(x, low))
+        take(sorted(self.accents(low, 1500), key=lambda x: (diff(x), x[-1:] == low[-1:])))       # „prosze” → „proszę”
+        for a, b in self.rep:
+            i = low.find(a)
+            while i >= 0:
+                take([low[:i] + b + low[i + len(a):]])
+                i = low.find(a, i + 1)
+        take(self.edits(low))
+        if not res:             # literówka i brak polskich znaków naraz
+            for x in self.edits(low):
+                take(self.accents(x, 12), 6)
+                if len(res) >= 6 or time.monotonic() > stop:
+                    break
+        if len(res) < 3:
+            res += [low[:i] + " " + low[i:] for i in range(1, len(low) - 1) if (i > 1 or low[0] in "wzouia") and self.spell(low[:i]) and self.spell(low[i:])]
+        return [x if x != x.lower() and not word.isupper() else cap(x) for x in dict.fromkeys(res)]
+
+
 class Speller:
-    """Polska pisownia bez internetu (Hunspell ze słownikiem SJP.PL)."""
+    """Polska pisownia bez internetu (słownik SJP.PL)."""
     WORD = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)*")
     SKIP = re.compile(r"\d|@|/{2}|www\.|\w\.\w|_")
 
     def __init__(self):
         self.on, self.h, self.tried, self.cache, self.extra = True, None, False, {}, set()
-        self.own = set()
+        self.own, self.why = set(), "brak pliku słownika"
         try:
             with open(WORDS_FILE, encoding="utf-8") as f:
                 self.own = {w.strip() for w in f if w.strip()}
@@ -683,10 +805,9 @@ class Speller:
             for d in (getattr(sys, "_MEIPASS", ""), os.path.dirname(os.path.abspath(__file__)), "/tmp/sp/ldic/pl_PL"):
                 if d and os.path.exists(os.path.join(d, "pl_PL.dic")):
                     try:
-                        from hunspell import Hunspell
-                        self.h = Hunspell("pl_PL", hunspell_data_dir=d)
+                        self.h = PolishDict(d)
                     except Exception:
-                        pass
+                        self.why = traceback.format_exc()
                     break
         return self.h is not None
 
@@ -4046,8 +4167,8 @@ class MainWindow(QMainWindow):
         m.addAction("O programie", lambda: QMessageBox.about(
             self, APP_NAME, f"<b>{APP_NAME} {app_version()}</b><br><br>Wypełnianie druków PDF i konwersja plików.<br>"
             "Działa bez internetu, dokumenty nie opuszczają komputera.<br><br>"
-            "Korzysta z PyMuPDF (AGPL), Qt (LGPL), Tesseract, pdf2docx, OpenCV, openpyxl, Pillow i Hunspell "
-            "ze słownikiem SJP.PL."))
+            "Korzysta z PyMuPDF (AGPL), Qt (LGPL), Tesseract, pdf2docx, OpenCV, openpyxl, Pillow "
+            "i słownika SJP.PL."))
 
     def show_help(self):
         QMessageBox.information(self, "Jak tego używać", (
@@ -4758,7 +4879,8 @@ def self_test(win, out):
     edit_ok = "Poprawiono żółć" in t2 and "58-500" not in t2 and "Zażółć gęślą jaźń" in t2
     shutil.rmtree(td, ignore_errors=True)
     conv = test_convert()
-    conv["pisownia"] = SPELL.bad("złącze zlacze 58-500") == [(7, 13)] and SPELL.suggest("zlacze")[:1] == ["złącze"] or "nie działa"
+    sp = (SPELL.bad("złącze zlacze 58-500"), SPELL.suggest("zlacze")[:1] if SPELL.ready() else SPELL.why)
+    conv["pisownia"] = sp == ([(7, 13)], ["złącze"]) or ascii(sp)
     conv["poprawianie"] = edit_ok or ascii(t2)
     import certifi
     conv["certyfikaty"] = os.path.exists(certifi.where()) and len(ssl_context().get_ca_certs()) > 50
