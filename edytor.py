@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QColo
                                QVBoxLayout, QWidget)
 
 APP_NAME = "Edytor PDF"
-VERSION = "1.6"
+VERSION = "1.7"
 GITHUB_REPO = "bari12pl/EdytorPDF"
 CFG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "EdytorPDF")
 CFG_FILE = os.path.join(CFG_DIR, "ustawienia.json")
@@ -3555,8 +3555,75 @@ class MainWindow(QMainWindow):
                     w.setStyleSheet(link)
                     w.setCursor(Qt.PointingHandCursor)
                     w.clicked.connect(lambda _=0, p=p, fn=fn: self.guard(lambda: fn(p)))
-                    center(w)
+                    if head == "Szablony":
+                        center(w)
+                        continue
+                    w.setToolTip(p)
+                    x = QPushButton("✕")
+                    x.setToolTip("Usuń z listy (plik zostaje na dysku)")
+                    x.setCursor(Qt.PointingHandCursor)
+                    x.setFixedWidth(26)
+                    x.setStyleSheet("QPushButton{border:0;color:#7d8791;background:transparent;padding:4px}"
+                                    "QPushButton:hover{color:#ff9a8a}")
+                    x.clicked.connect(lambda _=0, p=p: self.guard(lambda: self.forget_recent(p)))
+                    row = QWidget()
+                    rl = QHBoxLayout(row)
+                    rl.setContentsMargins(26, 0, 0, 0)       # nazwa zostaje na środku mimo krzyżyka
+                    rl.setSpacing(0)
+                    rl.addWidget(w)
+                    rl.addWidget(x)
+                    center(row)
+                if head != "Szablony":
+                    c = QPushButton("Wyczyść historię")
+                    c.setStyleSheet(link.replace("#8fbcf2", "#9aa4ae") + "QPushButton{margin-top:8px}")
+                    c.setCursor(Qt.PointingHandCursor)
+                    c.clicked.connect(lambda: self.guard(self.clear_history))
+                    center(c)
         lay.addStretch(3)
+
+    def forget_recent(self, p):
+        self.cfg["ostatnie"] = [q for q in self.cfg["ostatnie"] if q != p]
+        save_cfg(self.cfg)
+        QTimer.singleShot(0, self.refresh_start)
+
+    def refresh_start(self):
+        if not self.doc:
+            self.build_start()
+
+    def clear_history(self):
+        """Lista ostatnich plików, a na życzenie także zapamiętane wpisy i kopie oryginałów."""
+        n, k = len(mem_files()), len(self.originals())
+        b = QMessageBox(QMessageBox.Question, APP_NAME, "Co wyczyścić? Twoje pliki PDF zostaną na dysku.", parent=self)
+        only = b.addButton("Tylko lista", QMessageBox.AcceptRole)
+        every = b.addButton("Lista, wpisy i kopie", QMessageBox.DestructiveRole) if n or k else None
+        b.addButton("Anuluj", QMessageBox.RejectRole)
+        if every:
+            b.setInformativeText(f"„Lista, wpisy i kopie” usunie też zapamiętane wpisy ({n}) i kopie oryginałów ({k}). "
+                                 "Zapisane wcześniej wpisy zostaną na stałe w PDF-ach, a nadpisanych plików nie da się już przywrócić.")
+        b.setDefaultButton(only)
+        b.exec()
+        if b.clickedButton() is None or b.clickedButton() not in (only, every):
+            return
+        self.cfg["ostatnie"] = []
+        left = 0
+        if b.clickedButton() is every:
+            self.cfg.pop("folder", None)
+            for p in mem_files() + [q[0] for q in self.originals()]:
+                try:
+                    os.remove(p)
+                except OSError:
+                    left += 1
+        save_cfg(self.cfg)
+        QTimer.singleShot(0, self.refresh_start)
+        self.statusBar().showMessage(f"Nie udało się usunąć plików: {left}. Spróbuj po ponownym uruchomieniu programu."
+                                     if left else "Wyczyszczono.", 6000)
+
+    def set_recent(self, on):
+        self.cfg["historia"] = on
+        if not on:
+            self.cfg["ostatnie"] = []
+        save_cfg(self.cfg)
+        QTimer.singleShot(0, self.refresh_start)
 
     def refresh_ui(self):
         on = self.doc is not None
@@ -4158,6 +4225,13 @@ class MainWindow(QMainWindow):
         if mem_files():
             m.addAction("Usuń zapamiętane wpisy…", self.forget_entries)
         m.addSeparator()
+        a = m.addAction("Pamiętaj ostatnio otwierane")
+        a.setCheckable(True)
+        a.setChecked(self.cfg.get("historia", True))
+        a.toggled.connect(self.set_recent)
+        if self.cfg["ostatnie"] or mem_files() or self.originals():
+            m.addAction("Wyczyść historię…", lambda: self.guard(self.clear_history))
+        m.addSeparator()
         m.addAction("Jak tego używać", self.show_help)
         m.addAction("Sprawdź aktualizacje…", lambda: self.updater.check(True))
         a = m.addAction("Sprawdzaj aktualizacje przy starcie")
@@ -4294,7 +4368,8 @@ class MainWindow(QMainWindow):
     def remember(self, path):
         path = os.path.abspath(path)
         self.cfg["folder"] = os.path.dirname(path)
-        self.cfg["ostatnie"] = [path] + [p for p in self.cfg["ostatnie"] if p != path][:9]
+        if self.cfg.get("historia", True):
+            self.cfg["ostatnie"] = [path] + [p for p in self.cfg["ostatnie"] if p != path][:9]
         save_cfg(self.cfg)
 
     def set_document(self, base, pages, images, title, path, sha, enc=None):
