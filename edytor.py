@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QColo
                                QVBoxLayout, QWidget)
 
 APP_NAME = "Edytor PDF"
-VERSION = "1.3"
+VERSION = "1.4"
 GITHUB_REPO = "bari12pl/EdytorPDF"
 CFG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "EdytorPDF")
 CFG_FILE = os.path.join(CFG_DIR, "ustawienia.json")
@@ -532,6 +532,11 @@ def page_text(page):
                               "Times New Roman" if f & 4 and "arial" not in nm and "helv" not in nm else "Arial",
                       "hidden": not sp.get("char_flags", 8) & 24 or sp.get("alpha", 255) == 0}
                 row += [{"c": c["c"], "r": fitz.Rect(c["bbox"]), "o": c["origin"], "st": st} for c in sp["chars"]]
+            for c in row:
+                c["lead"] = False
+            for m in re.finditer(r"([._…·])(?:\s?\1){3,}|…{2,}", "".join(c["c"] for c in row)):
+                for c in row[m.start():m.end()]:        # wykropkowana linia do wypełnienia
+                    c["lead"] = True
             if any(c["c"].strip() for c in row):
                 out.append({"chars": row, "dir": ln["dir"], "hor": abs(ln["dir"][0] - 1) < .01})
     return out
@@ -550,35 +555,102 @@ def runs_text(runs):
     return out.strip()
 
 
-def wipe_text(page, runs):
-    """Usuwa z PDF dokładnie te znaki (nie zakrywa). Skan z ukrytym tekstem: zamalowuje też obraz."""
+def char_keys(lines):
     from collections import Counter
-    count = lambda ls: Counter(c["c"] for ln in ls for c in ln["chars"] if c["c"].strip())
-    before = count(page_text(page))
-    gone, hidden = Counter(), False
-    for ln, chars in runs:
-        cs = [c for c in chars if c["c"].strip()]
-        if not cs:
-            continue
-        gone.update(c["c"] for c in cs)
+    return Counter((c["c"], round(c["o"][0]), round(c["o"][1])) for ln in lines for c in ln["chars"] if c["c"].strip())
+
+
+def missing_chars(page, keep):
+    """Znaki, które miały zostać, a zniknęły, oraz czy zostało coś, co miało zniknąć."""
+    left = {}
+    for ln in page_text(page):
+        for c in ln["chars"]:
+            if c["c"].strip():
+                left.setdefault(c["c"], []).append(c["o"])
+    lost = []
+    for c in keep:
+        q = left.get(c["c"], [])
+        k = next((k for k, o in enumerate(q) if abs(o[0] - c["o"][0]) < .6 and abs(o[1] - c["o"][1]) < .6), None)
+        if k is None:
+            lost.append(c)
+        else:
+            q.pop(k)
+    return lost, any(left.values())
+
+
+def cut_runs(page, runs, band):
+    """Usuwa znaki cienkim paskiem na wysokości „band” (0 = góra litery, 1 = dół)."""
+    for ln, cs in runs:
         a, b = cs[0]["r"], cs[-1]["r"]
-        hid = cs[0]["st"]["hidden"]
-        hidden = hidden or hid
-        if hid:
-            page.add_redact_annot(a | b, fill=(1, 1, 1), cross_out=False)
-        elif ln["hor"]:
-            m, h = (a.y0 + a.y1) / 2, a.height * .06
+        if ln["hor"]:
+            y = a.y0 + a.height * band
             x0, x1 = a.x0 + a.width * .35, b.x1 - b.width * .35
-            page.add_redact_annot(fitz.Rect(x0, m - h, max(x1, x0 + .2), m + h), fill=False, cross_out=False)
+            page.add_redact_annot(fitz.Rect(x0, y - .12, max(x1, x0 + .2), y + .12), fill=False, cross_out=False)
         else:
             for c in cs:
                 q = c["r"]
                 page.add_redact_annot(fitz.Rect(q.x0 + q.width * .4, q.y0 + q.height * .4, q.x1 - q.width * .4,
                                                 q.y1 - q.height * .4), fill=False, cross_out=False)
-    page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS if hidden else fitz.PDF_REDACT_IMAGE_NONE,
-                          graphics=fitz.PDF_REDACT_LINE_ART_NONE, text=fitz.PDF_REDACT_TEXT_REMOVE)
-    if not hidden and count(page_text(page)) != before - gone:
+    page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+                          text=fitz.PDF_REDACT_TEXT_REMOVE)
+
+
+def wipe_text(page, runs):
+    """Usuwa z PDF dokładnie te znaki (nie zakrywa). Skan z ukrytym tekstem: zamalowuje też obraz."""
+    clean = []
+    for ln, chars in runs:
+        cs = [c for c in chars if c["c"].strip()]
+        part = []
+        for c in cs + [None]:                   # kawałki bez dziur: między nimi mogą stać inne znaki
+            if part and (c is None or ln["hor"] and c["r"].x0 - part[-1]["r"].x1 > 1.5 * c["st"]["size"]):
+                clean.append((ln, part))
+                part = []
+            if c is not None:
+                part.append(c)
+    hidden = [q for q in clean if q[1][0]["st"]["hidden"]]
+    clean = [q for q in clean if not q[1][0]["st"]["hidden"]]
+    if hidden:
+        for ln, cs in hidden:
+            page.add_redact_annot(cs[0]["r"] | cs[-1]["r"], fill=(1, 1, 1), cross_out=False)
+        page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS, graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+                              text=fitz.PDF_REDACT_TEXT_REMOVE)
+    if not clean:
+        return
+    gone = char_keys([{"chars": cs} for _, cs in clean])
+    keep = []
+    for ln in page_text(page):
+        for c in ln["chars"]:
+            k = (c["c"], round(c["o"][0]), round(c["o"][1]))
+            if c["c"].strip():
+                if gone.get(k, 0) > 0:
+                    gone[k] -= 1
+                else:
+                    keep.append(c)
+    # próby na kopii strony: szuka wysokości, na której pasek nie dotyka sąsiednich znaków
+    best = None
+    for band in (.5, .3, .12, .7, .05, .88, .02, .95):
+        d = fitz.open()
+        d.insert_pdf(page.parent, from_page=page.number, to_page=page.number)
+        cut_runs(d[0], clean, band)
+        lost, rest = missing_chars(d[0], keep)
+        if rest:
+            continue
+        if best is None or len(lost) < len(best[1]):
+            best = (band, lost)
+        if not lost:
+            break
+    if best is None or any(c["c"] not in "._…·-–—" for c in best[1]):
         raise ConvError("Tego fragmentu nie da się usunąć bez naruszenia sąsiedniego tekstu. Nic nie zostało zmienione.")
+    cut_runs(page, clean, best[0])
+    if best[1]:             # kropki lub linia pod tekstem wracają dokładnie na swoje miejsca
+        if not page.is_wrapped:
+            page.wrap_contents()
+        ff, tws = pdf_font(Fonts.path("Arial", 0))[0], {}
+        for c in best[1]:
+            tws.setdefault(c["st"]["color"], fitz.TextWriter(page.rect)).append(c["o"], c["c"], font=ff,
+                                                                               fontsize=c["st"]["size"])
+        for color, tw in tws.items():
+            tw.write_text(page, color=rgb(color))
 
 
 def wipe_area(page, rect):
@@ -1074,7 +1146,7 @@ class PdfView(QGraphicsView):
             for i, c in enumerate(ln["chars"]):
                 r = c["r"]
                 if c["c"].strip() and r.x0 - m <= lp.x() <= r.x1 + m and r.y0 <= lp.y() <= r.y1:
-                    d = abs(lp.y() - (r.y0 + r.y1) / 2)
+                    d = abs(lp.y() - (r.y0 + r.y1) / 2) + 100 * c["lead"]      # tekst przed kropkami pod nim
                     if best is None or d < best[0]:
                         best = (d, ln, i)
         return best and best[1:]
@@ -1085,7 +1157,7 @@ class PdfView(QGraphicsView):
         if not ln["hor"]:
             return cs
         gap = lambda a, b: b["r"].x0 - a["r"].x1 > 1.2 * a["st"]["size"]
-        solid = [k for k, c in enumerate(cs) if c["c"].strip()]
+        solid = [k for k, c in enumerate(cs) if c["c"].strip() and c["lead"] == cs[i]["lead"]]
         n = solid.index(i)
         a = b = n
         far = lambda p, q: gap(cs[solid[p]], cs[solid[q]]) or solid[q] - solid[p] > 4
@@ -1110,7 +1182,7 @@ class PdfView(QGraphicsView):
         d = self.tdrag
         lines = self.text(d["page"])
         if d["flow"]:
-            flat = [(n, i) for n, ln in enumerate(lines) for i in range(len(ln["chars"]))]
+            flat = [(n, i) for n, ln in enumerate(lines) for i, c in enumerate(ln["chars"]) if d["lead"] or not c["lead"]]
 
             def spot(p):
                 best = None
@@ -1134,6 +1206,9 @@ class PdfView(QGraphicsView):
                 cs = [c for c in ln["chars"] if q.contains(QPointF((c["r"].x0 + c["r"].x1) / 2, (c["r"].y0 + c["r"].y1) / 2))]
                 if any(c["c"].strip() for c in cs):
                     runs.append((ln, cs))
+            real = [(ln, [c for c in cs if not c["lead"]]) for ln, cs in runs]
+            real = [(ln, cs) for ln, cs in real if any(c["c"].strip() for c in cs)]
+            runs = real or runs             # kropki zaznaczają się tylko wtedy, gdy nie ma nic innego
             self.set_tsel(d["page"], runs, q)
 
     def one_line(self):
@@ -1274,7 +1349,9 @@ class PdfView(QGraphicsView):
         if win.tool == "sel" and it is None:
             win.select(None)
             self.set_tsel(page)
-            self.tdrag = {"page": page, "p0": lp, "flow": self.line_at(page, lp) is not None, "at": e.position()}
+            on = self.line_at(page, lp)
+            self.tdrag = {"page": page, "p0": lp, "flow": on is not None, "at": e.position(),
+                          "lead": bool(on and on[0]["chars"][on[1]]["lead"])}
             return
         self.set_tsel(page)
         if it is None or (win.tool in ("v", "x") and not it["field"]) or win.tool in ("img", "stamp"):
