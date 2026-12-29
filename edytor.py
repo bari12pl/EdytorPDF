@@ -31,17 +31,25 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QColo
                                QVBoxLayout, QWidget)
 
 APP_NAME = "Edytor PDF"
-VERSION = "1.2"
+VERSION = "1.3"
 GITHUB_REPO = "bari12pl/EdytorPDF"
 CFG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "EdytorPDF")
 CFG_FILE = os.path.join(CFG_DIR, "ustawienia.json")
 TPL_DIR = os.path.join(CFG_DIR, "szablony")
 SIG_DIR = os.path.join(CFG_DIR, "podpisy")
+MEM_DIR = os.path.join(CFG_DIR, "zapisane")          # wpisy zapisanych PDF-ów, tylko na tym komputerze
 IMG_EXT = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp")
 DRAFT_EXT = ".epdf"
 OPEN_FILTER = ("Dokumenty (*.pdf *.epdf *.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp);;"
                "PDF (*.pdf);;Wersje robocze (*.epdf);;Zdjęcia i skany (*.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp)")
 DEFAULT_DATA = [["Imię i nazwisko", ""], ["Adres", ""], ["Kod i miejscowość", ""], ["Telefon", ""], ["E-mail", ""]]
+
+
+PLAIN = {0xA0: " ", 0xAD: "-"}        # twarda spacja i ukryty myślnik, częste w PDF-ach pisanych Arialem
+
+
+class ConvError(Exception):
+    """Błąd z wyjaśnieniem dla użytkownika."""
 
 
 # ---------------------------------------------------------------- ustawienia
@@ -507,6 +515,103 @@ def template_meta(path):
         return json.loads(z.read("dane.json").decode("utf-8"))
 
 
+# ---------------------------------------------------------------- tekst, który już jest w PDF
+def page_text(page):
+    """Wiersze tekstu strony; każdy znak ma prostokąt, linię bazową i styl."""
+    out = []
+    fl = fitz.TEXT_PRESERVE_WHITESPACE | fitz.TEXT_MEDIABOX_CLIP
+    for n, b in enumerate(page.get_text("rawdict", flags=fl)["blocks"]):
+        for ln in b.get("lines", []):
+            row = []
+            for sp in ln["spans"]:
+                f = sp["flags"]
+                nm = sp["font"].lower()
+                st = {"size": sp["size"], "color": "#%06x" % (sp["color"] & 0xFFFFFF),
+                      "bold": bool(f & 16) or "bold" in nm,
+                      "font": "Courier New" if f & 8 or "courier" in nm else
+                              "Times New Roman" if f & 4 and "arial" not in nm and "helv" not in nm else "Arial",
+                      "hidden": not sp.get("char_flags", 8) & 24 or sp.get("alpha", 255) == 0}
+                row += [{"c": c["c"], "r": fitz.Rect(c["bbox"]), "o": c["origin"], "st": st} for c in sp["chars"]]
+            if any(c["c"].strip() for c in row):
+                out.append({"chars": row, "dir": ln["dir"], "hor": abs(ln["dir"][0] - 1) < .01})
+    return out
+
+
+def runs_text(runs):
+    out, last = "", None
+    for ln, chars in runs:
+        t = "".join(c["c"] for c in chars).translate(PLAIN)
+        r = chars[0]["r"]
+        if last is not None:
+            same = abs((r.y0 + r.y1) - (last.y0 + last.y1)) < (r.y1 - r.y0) and r.x0 >= last.x0
+            out = out.rstrip() + (" " if same else "\n")
+        out += t
+        last = r
+    return out.strip()
+
+
+def wipe_text(page, runs):
+    """Usuwa z PDF dokładnie te znaki (nie zakrywa). Skan z ukrytym tekstem: zamalowuje też obraz."""
+    from collections import Counter
+    count = lambda ls: Counter(c["c"] for ln in ls for c in ln["chars"] if c["c"].strip())
+    before = count(page_text(page))
+    gone, hidden = Counter(), False
+    for ln, chars in runs:
+        cs = [c for c in chars if c["c"].strip()]
+        if not cs:
+            continue
+        gone.update(c["c"] for c in cs)
+        a, b = cs[0]["r"], cs[-1]["r"]
+        hid = cs[0]["st"]["hidden"]
+        hidden = hidden or hid
+        if hid:
+            page.add_redact_annot(a | b, fill=(1, 1, 1), cross_out=False)
+        elif ln["hor"]:
+            m, h = (a.y0 + a.y1) / 2, a.height * .06
+            x0, x1 = a.x0 + a.width * .35, b.x1 - b.width * .35
+            page.add_redact_annot(fitz.Rect(x0, m - h, max(x1, x0 + .2), m + h), fill=False, cross_out=False)
+        else:
+            for c in cs:
+                q = c["r"]
+                page.add_redact_annot(fitz.Rect(q.x0 + q.width * .4, q.y0 + q.height * .4, q.x1 - q.width * .4,
+                                                q.y1 - q.height * .4), fill=False, cross_out=False)
+    page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS if hidden else fitz.PDF_REDACT_IMAGE_NONE,
+                          graphics=fitz.PDF_REDACT_LINE_ART_NONE, text=fitz.PDF_REDACT_TEXT_REMOVE)
+    if not hidden and count(page_text(page)) != before - gone:
+        raise ConvError("Tego fragmentu nie da się usunąć bez naruszenia sąsiedniego tekstu. Nic nie zostało zmienione.")
+
+
+def wipe_area(page, rect):
+    """Czyści prostokąt na biało, razem z pikselami skanu pod spodem."""
+    page.add_redact_annot(fitz.Rect(rect), fill=(1, 1, 1), cross_out=False)
+    page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS, graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
+                          text=fitz.PDF_REDACT_TEXT_REMOVE)
+
+
+# ---------------------------------------------------------------- pamięć wpisów zapisanych PDF-ów
+def mem_path(data):
+    return os.path.join(MEM_DIR, hashlib.sha1(data).hexdigest() + DRAFT_EXT)
+
+
+def mem_files():
+    try:
+        fs = [os.path.join(MEM_DIR, f) for f in os.listdir(MEM_DIR) if f.endswith(DRAFT_EXT)]
+        return sorted(fs, key=os.path.getmtime, reverse=True)
+    except OSError:
+        return []
+
+
+def mem_trim():
+    total = 0
+    for n, p in enumerate(mem_files()):
+        try:
+            total += os.path.getsize(p)
+            if n >= 300 or total > 500 * 1048576:
+                os.remove(p)
+        except OSError:
+            pass
+
+
 # ---------------------------------------------------------------- wyczuwanie linii i kratek na druku
 class Raster:
     """Szary obraz strony, 2 punkty na 1 pt. Działa tak samo dla druków, kropek i skanów."""
@@ -764,6 +869,15 @@ class PageItem(QGraphicsItem):
         win = self.view.win
         for it in win.pages[self.idx]:
             self.view.paint_item(p, it, it is win.view.edit_item, it is win.sel)
+        ts = self.view.tsel
+        if ts and ts["page"] == self.idx:
+            for q in ts["rects"]:
+                p.fillRect(q, QColor(40, 120, 255, 80))
+            if ts["area"] is not None and not ts["runs"]:
+                p.setPen(QPen(QColor("#2f7de1"), 1.2 / self.view.zoom, Qt.DashLine))
+                p.setBrush(QColor(40, 120, 255, 35))
+                p.drawRect(ts["area"])
+                p.setBrush(Qt.NoBrush)
 
 
 class Editor(QTextEdit):
@@ -815,6 +929,9 @@ class PdfView(QGraphicsView):
         self.edit_item, self.edit_page, self.edit_before = None, 0, None
         self.drag = None
         self.rasters = {}
+        self.texts = {}
+        self.tsel = None          # zaznaczony tekst dokumentu
+        self.tdrag = None
         self.imgs = {}
         self.ed = Editor(self)
         self.ed.textChanged.connect(self.on_text)
@@ -826,7 +943,7 @@ class PdfView(QGraphicsView):
     # ----- strony
     def rebuild(self):
         self.sc.clear()
-        self.items_p, self.rasters = [], {}
+        self.items_p, self.rasters, self.texts, self.tsel = [], {}, {}, None
         y, mw = 0, 0
         doc = self.win.doc
         sizes = [(doc[i].rect.width, doc[i].rect.height) for i in range(doc.page_count)]
@@ -944,6 +1061,85 @@ class PdfView(QGraphicsView):
     def movable(self, it):
         return not it["lock"] or (self.win.layout_mode and not it.get("form"))
 
+    # ----- zaznaczanie tekstu, który jest w PDF
+    def text(self, page):
+        if page not in self.texts:
+            self.texts[page] = page_text(self.win.doc[page])
+        return self.texts[page]
+
+    def line_at(self, page, lp):
+        m = 1.5
+        best = None
+        for ln in self.text(page):
+            for i, c in enumerate(ln["chars"]):
+                r = c["r"]
+                if c["c"].strip() and r.x0 - m <= lp.x() <= r.x1 + m and r.y0 <= lp.y() <= r.y1:
+                    d = abs(lp.y() - (r.y0 + r.y1) / 2)
+                    if best is None or d < best[0]:
+                        best = (d, ln, i)
+        return best and best[1:]
+
+    def segment(self, ln, i):
+        """Spójny kawałek wiersza wokół znaku (dziura jak między kolumnami rozdziela)."""
+        cs = ln["chars"]
+        if not ln["hor"]:
+            return cs
+        gap = lambda a, b: b["r"].x0 - a["r"].x1 > 1.2 * a["st"]["size"]
+        solid = [k for k, c in enumerate(cs) if c["c"].strip()]
+        n = solid.index(i)
+        a = b = n
+        far = lambda p, q: gap(cs[solid[p]], cs[solid[q]]) or solid[q] - solid[p] > 4
+        while a > 0 and not far(a - 1, a):
+            a -= 1
+        while b < len(solid) - 1 and not far(b, b + 1):
+            b += 1
+        return cs[solid[a]:solid[b] + 1]
+
+    def set_tsel(self, page, runs=(), area=None):
+        runs = [(ln, cs) for ln, cs in runs if cs]
+        rects = []
+        for ln, cs in runs:
+            q = fitz.Rect(cs[0]["r"])
+            for c in cs[1:]:
+                q |= c["r"]
+            rects.append(QRectF(q.x0, q.y0, q.width, q.height))
+        self.tsel = {"page": page, "runs": runs, "area": area, "rects": rects} if runs or area is not None else None
+        self.viewport().update()
+
+    def tsel_drag(self, lp):
+        d = self.tdrag
+        lines = self.text(d["page"])
+        if d["flow"]:
+            flat = [(n, i) for n, ln in enumerate(lines) for i in range(len(ln["chars"]))]
+
+            def spot(p):
+                best = None
+                for k, (n, i) in enumerate(flat):
+                    q = lines[n]["chars"][i]["r"]
+                    dy = max(q.y0 - p.y(), 0, p.y() - q.y1)
+                    dx = max(q.x0 - p.x(), 0, p.x() - q.x1)
+                    v = dy * 4 + dx + abs(p.y() - (q.y0 + q.y1) / 2) * .01
+                    if best is None or v < best[0]:
+                        best = (v, k + (p.x() > (q.x0 + q.x1) / 2))
+                return best[1]
+            a, b = sorted((spot(d["p0"]), spot(lp)))
+            runs = {}
+            for n, i in flat[a:b]:
+                runs.setdefault(n, []).append(lines[n]["chars"][i])
+            self.set_tsel(d["page"], [(lines[n], cs) for n, cs in runs.items()])
+        else:
+            q = QRectF(d["p0"], lp).normalized() & QRectF(0, 0, *self.items_p[d["page"]].size)
+            runs = []
+            for ln in lines:
+                cs = [c for c in ln["chars"] if q.contains(QPointF((c["r"].x0 + c["r"].x1) / 2, (c["r"].y0 + c["r"].y1) / 2))]
+                if any(c["c"].strip() for c in cs):
+                    runs.append((ln, cs))
+            self.set_tsel(d["page"], runs, q)
+
+    def one_line(self):
+        t = self.tsel
+        return bool(t and len(t["runs"]) == 1 and t["runs"][0][0]["hor"] and not t["runs"][0][1][0]["st"]["hidden"])
+
     # ----- pisanie
     def start_edit(self, page, it, select_all=False, before=None):
         self.commit()
@@ -1026,6 +1222,11 @@ class PdfView(QGraphicsView):
             return
         self.edit_item = None
         self.ed.hide()
+        if "was" in it:             # poprawiany tekst dokumentu: bez zmian wraca oryginał z jego czcionką
+            if it.pop("was") == it["text"]:
+                self.win.restore(self.edit_before)
+                self.setFocus()
+                return
         if not it["field"] and not it["text"].strip():
             pg = self.win.pages[self.edit_page]
             pg[:] = [i for i in pg if i is not it]
@@ -1070,6 +1271,12 @@ class PdfView(QGraphicsView):
             self.drag = {"mode": "size", "it": sel, "p0": lp, "o": dict(sel), "r": bbox(sel), "before": win.snap()}
             return
         it = self.hit(page, lp)
+        if win.tool == "sel" and it is None:
+            win.select(None)
+            self.set_tsel(page)
+            self.tdrag = {"page": page, "p0": lp, "flow": self.line_at(page, lp) is not None, "at": e.position()}
+            return
+        self.set_tsel(page)
         if it is None or (win.tool in ("v", "x") and not it["field"]) or win.tool in ("img", "stamp"):
             if it is not None and it["field"] and win.tool == "stamp" and it["k"] == "text":
                 b = win.snap()
@@ -1091,6 +1298,10 @@ class PdfView(QGraphicsView):
     def mouseMoveEvent(self, e):
         page, lp = self.locate(e.position().toPoint())
         d = self.drag
+        if self.tdrag:
+            if (e.position() - self.tdrag["at"]).manhattanLength() > 4:
+                self.tsel_drag(self.mapToScene(e.position().toPoint()) - self.items_p[self.tdrag["page"]].pos())
+            return
         if not d:
             if page is not None:
                 it, s = self.hit(page, lp), self.win.sel
@@ -1102,7 +1313,8 @@ class PdfView(QGraphicsView):
                 elif it is not None:
                     c = Qt.PointingHandCursor if it["k"] == "mark" or it["choices"] else Qt.IBeamCursor
                 else:
-                    c = Qt.IBeamCursor if self.win.tool == "text" else Qt.CrossCursor
+                    c = Qt.IBeamCursor if self.win.tool == "text" or \
+                        self.win.tool == "sel" and self.line_at(page, lp) else Qt.CrossCursor
                 self.viewport().setCursor(c)
             else:
                 self.viewport().setCursor(Qt.ArrowCursor)
@@ -1136,6 +1348,13 @@ class PdfView(QGraphicsView):
 
     def mouseReleaseEvent(self, e):
         d, self.drag = self.drag, None
+        if self.tdrag:
+            self.tdrag = None
+            a = self.tsel and self.tsel["area"]
+            if a is not None and a and not self.tsel["runs"] and (a.width() < 3 or a.height() < 3):
+                self.set_tsel(0)
+            self.win.update_hint()
+            return
         if not d:
             return super().mouseReleaseEvent(e)
         if d["mode"] == "move" and not d["moved"]:
@@ -1146,6 +1365,13 @@ class PdfView(QGraphicsView):
         self.win.push(d["before"])
 
     def mouseDoubleClickEvent(self, e):
+        if self.win.tool == "sel" and e.button() == Qt.LeftButton and self.win.doc:
+            page, lp = self.locate(e.position().toPoint())
+            if page is not None and self.hit(page, lp) is None:
+                at = self.line_at(page, lp)
+                if at:
+                    self.win.guard(lambda: self.win.edit_text(page, at[0], self.segment(*at)))
+                return
         self.mousePressEvent(e)
 
     def contextMenuEvent(self, e):
@@ -1155,11 +1381,29 @@ class PdfView(QGraphicsView):
         page, lp = self.locate(e.pos())
         it = self.hit(page, lp) if page is not None else None
         if it is None:
+            win, m, t = self.win, QMenu(self), self.tsel
+            if page is None:
+                return
+            inside = t and t["page"] == page and any(q.contains(lp) for q in t["rects"] + ([t["area"]] if t["area"] else []))
+            if not inside:
+                at = self.line_at(page, lp)
+                self.set_tsel(page, [(at[0], self.segment(*at))] if at else [])
+                t = self.tsel
+            if t:
+                m.addAction("Kopiuj", lambda: win.guard(win.copy_text))
+                if self.one_line():
+                    m.addAction("Popraw", lambda: win.guard(lambda: win.edit_text(page, *t["runs"][0])))
+                m.addAction("Usuń" if t["runs"] else "Wyczyść na biało", lambda: win.guard(win.delete_text))
+            if QApplication.clipboard().text().strip():
+                m.addAction("Wklej tutaj", lambda: win.guard(lambda: win.paste_at(page, lp)))
+            if m.actions():
+                m.exec(e.globalPos())
             return
         self.win.select(it)
         m = QMenu(self)
         if it["k"] == "text":
             m.addAction("Popraw tekst", lambda: self.start_edit(page, it))
+            m.addAction("Kopiuj", lambda: QApplication.clipboard().setText(it["text"]))
             if self.movable(it):
                 m.addAction("Powiel", self.win.duplicate)
         if self.movable(it):
@@ -1236,7 +1480,22 @@ class PdfView(QGraphicsView):
 
     def keyPressEvent(self, e):
         win, it, k = self.win, self.win.sel, e.key()
-        if k in (Qt.Key_Tab, Qt.Key_Backtab):
+        if e.matches(QKeySequence.Copy):
+            if self.tsel:
+                win.guard(win.copy_text)
+            elif it is not None and it["k"] == "text":
+                QApplication.clipboard().setText(it["text"])
+        elif e.matches(QKeySequence.Paste):
+            t = QApplication.clipboard().text().strip()
+            if t:
+                win.set_stamp(t.replace("\r\n", "\n"), "")
+        elif e.matches(QKeySequence.SelectAll) and win.doc:
+            win.set_tool("sel")
+            page = self.current_page()
+            self.set_tsel(page, [(ln, ln["chars"]) for ln in self.text(page)])
+        elif self.tsel and k in (Qt.Key_Delete, Qt.Key_Backspace):
+            win.guard(win.delete_text)
+        elif k in (Qt.Key_Tab, Qt.Key_Backtab):
             win.next_field(-1 if k == Qt.Key_Backtab else 1)
         elif it is not None and k in (Qt.Key_Delete, Qt.Key_Backspace):
             win.delete_sel()
@@ -1254,6 +1513,7 @@ class PdfView(QGraphicsView):
         elif k == Qt.Key_Escape:
             win.set_tool("text")
             win.select(None)
+            self.set_tsel(0)
         else:
             super().keyPressEvent(e)
 
@@ -1267,10 +1527,6 @@ OFFICE = {".doc": "word", ".docx": "word", ".docm": "word", ".rtf": "word", ".od
           ".ppt": "power", ".pptx": "power", ".pptm": "power", ".odp": "power"}
 CONV_EXT = (".pdf",) + IMG_EXT + tuple(OFFICE)
 OCR_DPI = 300
-
-
-class ConvError(Exception):
-    """Błąd z wyjaśnieniem dla użytkownika."""
 
 
 def tessdata_dir():
@@ -1703,9 +1959,6 @@ def prepare(doc, force, say, ocr_box):
     return fitz.open(stream=out.tobytes(garbage=1), filetype="pdf"), conf, len(todo)
 
 
-PLAIN = {0xA0: " ", 0xAD: "-"}        # twarda spacja i ukryty myślnik, częste w PDF-ach pisanych Arialem
-
-
 # ----- PDF → Word
 def tidy_docx(path):
     """Prawdziwe szerokości kolumn, wiersze rosnące razem z tekstem i całkowite wymiary."""
@@ -2045,6 +2298,21 @@ def convert_one(f, job, tmp, say, ocr_box):
         raise ConvError("To już jest PDF. Zaznacz „Połącz w jeden PDF”, jeśli chcesz go złączyć z innymi.")
     say("Otwieram w Office" if ext in OFFICE else "Otwieram", 0)
     signed = False
+    if t == "fragment":
+        d = fitz.open(src)
+        x0, y0, x1, y1 = job["rect"]
+        o = ocr_box().page(d[0], say)
+        if o["rot"]:
+            raise ConvError("Ta strona leży bokiem albo do góry nogami. Najpierw ją obróć (menu Strony).")
+        ws, k = [], o["k"]
+        for w in o["words"]:
+            x, y = (w[2] + w[4]) / 2, (w[3] + w[5]) / 2
+            if o["inv"] is not None:
+                q, a, b = o["inv"], x / k, y / k
+                x, y = (q[0][0] * a + q[0][1] * b + q[0][2]) * k, (q[1][0] * a + q[1][1] * b + q[1][2]) * k
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                ws.append((*w[2:6], w[0]))
+        return [], cell_text(ws, (-1e6, -1e6, 1e6, 1e6))
     doc = load_source(f, tmp)
     if ext == ".pdf":
         signed = doc.get_sigflags() == 3
@@ -2730,6 +2998,8 @@ class MainWindow(QMainWindow):
     def guard(self, fn):
         try:
             fn()
+        except ConvError as e:
+            QMessageBox.information(self, APP_NAME, str(e))
         except Exception as e:
             self.log_error()
             QMessageBox.warning(self, APP_NAME, f"Coś poszło nie tak:\n{e}\n\nTwoja praca jest nadal otwarta.")
@@ -2768,7 +3038,8 @@ class MainWindow(QMainWindow):
         self.tools = {}
         for key, text, tip in (("text", "Tekst", "Kliknij w druk i pisz"),
                                ("v", "✓", "Kliknij w kratkę, żeby ją zaznaczyć ptaszkiem"),
-                               ("x", "✗", "Kliknij w kratkę, żeby postawić krzyżyk")):
+                               ("x", "✗", "Kliknij w kratkę, żeby postawić krzyżyk"),
+                               ("sel", "Zaznacz", "Zaznacz tekst z PDF-a: Ctrl+C kopiuje, Delete usuwa, dwuklik poprawia")):
             a = self.act(text, lambda k=key: self.set_tool(k), None, tip, True)
             grp.addAction(a)
             self.tools[key] = a
@@ -2795,7 +3066,7 @@ class MainWindow(QMainWindow):
         tb.addAction(self.act("−", lambda: self.view.set_zoom(self.view.zoom / 1.2), "Ctrl+-", "Pomniejsz"))
         tb.addWidget(self.zoom_label)
         tb.addAction(self.act("+", lambda: self.view.set_zoom(self.view.zoom * 1.2), "Ctrl++", "Powiększ"))
-        tb.addAction(self.act("Szerokość", self.view.fit_width, "Ctrl+0", "Dopasuj do szerokości okna"))
+        tb.addAction(self.act("↔", self.view.fit_width, "Ctrl+0", "Dopasuj do szerokości okna"))
         tb.addWidget(self.menu_button("Więcej", "Wersja robocza, pomoc, aktualizacje", self.fill_more))
         self.act("Usuń", self.delete_sel)
         self.a_dup = self.act("Powiel", self.duplicate, "Ctrl+D")
@@ -2939,7 +3210,12 @@ class MainWindow(QMainWindow):
         elif self.tool == "img":
             t = "Kliknij miejsce, w którym ma być podpis. Esc anuluje."
         elif self.tool == "stamp":
-            t = f"Kliknij miejsce, w którym ma być „{self.stamp[0]}”. Esc anuluje."
+            t = f"Kliknij miejsce, w którym ma być „{self.stamp[0][:40]}”. Esc anuluje."
+        elif self.tool == "sel":
+            ts = self.view.tsel
+            t = ("Przeciągnij po tekście, żeby go zaznaczyć. Dwuklik poprawia tekst. Na skanie zaznacz prostokąt." if not ts else
+                 "Ctrl+C kopiuje, Delete usuwa z pliku." if ts["runs"] else
+                 "Ctrl+C rozpoznaje i kopiuje tekst z tego miejsca, Delete czyści je na biało.")
         elif self.tool in ("v", "x"):
             t = "Klikaj w kratki do zaznaczenia. Żeby wrócić do pisania, wybierz Tekst albo naciśnij Esc."
         elif any(i["field"] and not i.get("ro") for p in self.pages for i in p):
@@ -2962,6 +3238,15 @@ class MainWindow(QMainWindow):
         if before is not None and before != self.snap():
             self.undo_st.append(before)
             del self.undo_st[:-200]
+            seen, total = set(), 0          # duże dokumenty: cofanie nie może zająć całej pamięci
+            for n in range(len(self.undo_st) - 1, -1, -1):
+                q = self.undo_st[n][0]
+                if id(q) not in seen:
+                    seen.add(id(q))
+                    total += len(q)
+                    if total > 400e6 and len(seen) > 2:
+                        del self.undo_st[:n + 1]
+                        break
             self.redo_st.clear()
         self.view.viewport().update()
         self.refresh_ui()
@@ -2974,7 +3259,13 @@ class MainWindow(QMainWindow):
         if changed:
             self.base = base
             self.doc = fitz.open(stream=base, filetype="pdf")
+            sb, z = self.view.verticalScrollBar(), (self.view.zoom, self.view.fit)
+            at = sb.value()
             self.reload_pages()
+            if not z[1]:
+                self.view.set_zoom(z[0])
+            sb.setValue(at)
+        self.view.set_tsel(0)
         self.view.viewport().update()
         self.refresh_ui()
 
@@ -3079,6 +3370,114 @@ class MainWindow(QMainWindow):
             self.select(n)
             self.push(b)
 
+    # ----- tekst, który jest w PDF
+    def allowed(self, perm, what):
+        if self.enc and self.enc["perms"] != -1 and not self.enc["perms"] & perm:
+            QMessageBox.information(self, APP_NAME, f"Autor tego dokumentu zablokował {what}.")
+            return False
+        return True
+
+    def change_page(self, i, fn):
+        """Zmienia treść jednej strony, bez przeskakiwania widoku."""
+        doc = fitz.open(stream=self.base, filetype="pdf")
+        fn(doc[i])
+        self.base = doc.tobytes(garbage=1, deflate=True)
+        self.doc = self.thumb_doc = fitz.open(stream=self.base, filetype="pdf")
+        self.view.items_p[i].pm = None
+        self.view.rasters.pop(i, None)
+        self.view.texts.pop(i, None)
+        self.view.set_tsel(0)
+        self.thumb_q = [i] + [k for k in self.thumb_q if k != i]
+        QTimer.singleShot(0, self.next_thumb)
+
+    def copy_text(self):
+        t = self.view.tsel
+        if not t or not self.allowed(fitz.PDF_PERM_COPY, "kopiowanie"):
+            return
+        s = runs_text(t["runs"]) if t["runs"] else self.read_area(t["page"], t["area"])
+        if s:
+            QApplication.clipboard().setText(s)
+            self.statusBar().showMessage("Skopiowano: " + s.replace("\n", " ")[:80] +
+                                         ("" if t["runs"] else "   (ze skanu, sprawdź z oryginałem)"), 6000)
+        else:
+            self.statusBar().showMessage("W tym miejscu nie znalazłem tekstu.", 6000)
+
+    def read_area(self, i, q):
+        """Tekst z fragmentu skanu. OCR działa w osobnym procesie, więc nie zagraża otwartemu dokumentowi."""
+        self.statusBar().showMessage("Rozpoznaję tekst…")
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        QApplication.processEvents()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                d = fitz.open(stream=self.base, filetype="pdf")
+                d.select([i])
+                p = os.path.join(td, "s.pdf")
+                d.save(p)
+                job = {"files": [{"path": p, "pw": None, "stem": "s", "out": td}], "target": "fragment", "merge": False,
+                       "rect": [q.left(), q.top(), q.right(), q.bottom()], "log": os.path.join(td, "log")}
+                jp = os.path.join(td, "j.json")
+                with open(jp, "w", encoding="utf-8") as h:
+                    json.dump(job, h)
+                subprocess.run([sys.executable] + ([] if getattr(sys, "frozen", False) else [os.path.abspath(__file__)]) +
+                               ["--konwertuj", jp], timeout=120, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, creationflags=0x08000000 if os.name == "nt" else 0)
+                with open(job["log"], encoding="utf-8") as h:
+                    log = [json.loads(x) for x in h]
+        except subprocess.TimeoutExpired:
+            raise ConvError("Rozpoznawanie trwało zbyt długo.")
+        finally:
+            QApplication.restoreOverrideCursor()
+        for m in log:
+            if "err" in m:
+                raise ConvError(m["err"])
+        return next((m["note"] for m in log if "done" in m), "").strip()
+
+    def delete_text(self):
+        t = self.view.tsel
+        if not t or not self.allowed(fitz.PDF_PERM_MODIFY, "zmiany"):
+            return
+        b = self.snap()
+        if t["runs"]:
+            self.change_page(t["page"], lambda p: wipe_text(p, t["runs"]))
+        else:
+            q = t["area"]
+            self.change_page(t["page"], lambda p: wipe_area(p, (q.left(), q.top(), q.right(), q.bottom())))
+        self.push(b)
+        self.statusBar().showMessage("Usunięto. Ctrl+Z cofa.", 5000)
+
+    def edit_text(self, i, ln, chars):
+        """Istniejący tekst zamienia na wpis, który można poprawić i przesunąć."""
+        if not self.allowed(fitz.PDF_PERM_MODIFY, "zmiany"):
+            return
+        cs = [c for c in chars]
+        while cs and not cs[0]["c"].strip():
+            cs.pop(0)
+        while cs and not cs[-1]["c"].strip():
+            cs.pop()
+        if not cs:
+            return
+        if cs[0]["st"]["hidden"]:
+            QMessageBox.information(self, APP_NAME, "To jest skan, więc litery są obrazkiem. Zaznacz ten fragment, naciśnij "
+                                    "Delete, a potem wpisz nowy tekst.")
+            return
+        if not ln["hor"]:
+            QMessageBox.information(self, APP_NAME, "Pionowego lub ukośnego tekstu nie da się tu poprawić. Można go usunąć.")
+            return
+        b, st = self.snap(), cs[0]["st"]
+        self.change_page(i, lambda p: wipe_text(p, [(ln, cs)]))
+        size = round(st["size"] * 10) / 10
+        it = new_text(cs[0]["o"][0], 0, "".join(c["c"] for c in cs).translate(PLAIN), font=st["font"], size=size,
+                      bold=st["bold"], color=st["color"])
+        it["y"] = cs[0]["o"][1] - Fonts.get(it["font"], it["bold"])[2] * size
+        it["was"] = it["text"]
+        self.pages[i].append(it)
+        self.view.start_edit(i, it, before=b)
+
+    def paste_at(self, page, lp):
+        self.set_stamp(QApplication.clipboard().text().strip().replace("\r\n", "\n"), "")
+        if self.tool == "stamp":
+            self.view.place(page, lp)
+
     # ----- pasek czcionki
     def use_snap(self):
         return self.c_snap.isChecked()
@@ -3146,6 +3545,7 @@ class MainWindow(QMainWindow):
 
     def set_tool(self, t):
         self.view.commit()
+        self.view.set_tsel(0)
         self.tool = t
         for k, a in self.tools.items():
             a.setChecked(k == t)
@@ -3367,6 +3767,13 @@ class MainWindow(QMainWindow):
         a.setEnabled(self.doc is not None)
         a = m.addAction("Zamknij dokument", self.close_doc)
         a.setEnabled(self.doc is not None)
+        a = m.addAction("Pamiętaj wpisy zapisanych PDF-ów")
+        a.setToolTip("Wtedy zapisany PDF można otworzyć i dalej poprawiać. Wpisy są tylko na tym komputerze.")
+        a.setCheckable(True)
+        a.setChecked(self.cfg.get("pamietaj", True))
+        a.toggled.connect(lambda v: (self.cfg.update(pamietaj=v), save_cfg(self.cfg)))
+        if mem_files():
+            m.addAction("Usuń zapamiętane wpisy…", self.forget_entries)
         m.addSeparator()
         m.addAction("Jak tego używać", self.show_help)
         m.addAction("Sprawdź aktualizacje…", lambda: self.updater.check(True))
@@ -3390,8 +3797,10 @@ class MainWindow(QMainWindow):
             "<b>Szablon.</b> Wypełnij druk raz i wybierz Szablony → Zapisz ten druk jako szablon.<br><br>"
             "<b>Konwertuj.</b> Dodaj pliki, wybierz format i kliknij raz. Skany są rozpoznawane automatycznie, ale liczby "
             "zawsze porównaj z oryginałem.<br><br>"
-            "<b>Zapis.</b> Gotowy PDF to zawsze nowy plik. Wpisów nie da się już w nim zmienić, więc jeśli chcesz "
-            "coś dokończyć później, użyj Więcej → Zapisz wersję roboczą."))
+            "<b>Zaznacz.</b> Przeciągnij po tekście z PDF-a: Ctrl+C kopiuje, Delete usuwa z pliku, dwuklik poprawia. "
+            "Na skanie zaznacz prostokąt.<br><br>"
+            "<b>Zapis.</b> Gotowy PDF to zawsze nowy plik. Na tym komputerze możesz go potem otworzyć i dalej zmieniać "
+            "wpisy. Żeby dokończyć na innym komputerze, użyj Więcej → Zapisz wersję roboczą."))
 
     # ----- konwerter
     def convert(self, paths=()):
@@ -3443,6 +3852,22 @@ class MainWindow(QMainWindow):
         if not self.may_close():
             return
         try:
+            if path.lower().endswith(".pdf"):
+                with open(path, "rb") as h:
+                    mem = mem_path(h.read())
+                if os.path.exists(mem):
+                    try:
+                        base, d = unpack(mem)
+                    except Exception:
+                        base = None
+                    if base:
+                        self.set_document(base, d["pages"], d["images"], os.path.basename(path), d.get("src_path", ""),
+                                          d.get("src", ""))
+                        self.out_path, self.mem_key = path, mem
+                        self.remember(path)
+                        self.statusBar().showMessage("To Twój zapisany druk: wpisy można dalej poprawiać. "
+                                                     "Ctrl+S zapisze zmiany w tym samym pliku.", 10000)
+                        return
             if path.lower().endswith(DRAFT_EXT):
                 base, d = unpack(path)
                 self.set_document(base, d["pages"], d["images"], d["title"], path, d.get("src", ""))
@@ -3489,7 +3914,7 @@ class MainWindow(QMainWindow):
         self.view.imgs = {}
         self.doc = fitz.open(stream=base, filetype="pdf")
         self.title, self.src_path, self.src_sha = title, path, sha
-        self.out_path, self.draft_path, self.tpl_name = "", "", ""
+        self.out_path, self.draft_path, self.tpl_name, self.mem_key = "", "", "", ""
         self.sel, self.layout_mode, self.undo_st, self.redo_st = None, False, [], []
         self.saved_state = self.snap()
         self.view.fit = True
@@ -3665,7 +4090,7 @@ class MainWindow(QMainWindow):
         path = self.out_path
         if ask or not path:
             folder = os.path.dirname(self.src_path) if self.src_path else self.cfg.get("folder", "")
-            stem = os.path.splitext(self.title)[0]
+            stem = re.sub(r"_wypełniony(_\d+)?$", "", os.path.splitext(self.title)[0])
             sug, n = os.path.join(folder, f"{stem}_wypełniony.pdf"), 2
             while os.path.exists(sug):
                 sug = os.path.join(folder, f"{stem}_wypełniony_{n}.pdf")
@@ -3677,17 +4102,46 @@ class MainWindow(QMainWindow):
                 path += ".pdf"
             if self.is_source(path):
                 return
+        same = path == self.out_path
         try:
-            write_file(path, export_pdf(self.base, self.pages, self.images, self.enc))
+            data = export_pdf(self.base, self.pages, self.images, self.enc)
+            write_file(path, data)
         except PermissionError:
             QMessageBox.warning(self, APP_NAME, "Nie mogę zapisać tego pliku. Pewnie jest otwarty w innym programie. "
                                 "Zamknij go tam albo zapisz pod inną nazwą (Ctrl+Shift+S).")
             return
         self.out_path = path
         self.saved_state = self.snap()
+        self.keep_entries(data, same)
         self.refresh_ui()
         extra = "  Zachowuje zabezpieczenie oryginału." if self.enc else ""
         self.statusBar().showMessage(f"Zapisano: {path}{extra}", 8000)
+
+    def keep_entries(self, data, same):
+        """Zapamiętuje wpisy na tym komputerze, żeby zapisany PDF dało się dalej poprawiać. W PDF-ie nic nie ukrywa."""
+        if self.enc or not self.cfg.get("pamietaj", True):
+            return
+        try:
+            os.makedirs(MEM_DIR, exist_ok=True)
+            p = mem_path(data)
+            write_file(p, pack(self.base, self.pages, self.images,
+                               {"title": self.title, "src": self.src_sha, "src_path": self.src_path}))
+            if same and self.mem_key and self.mem_key != p and os.path.exists(self.mem_key):
+                os.remove(self.mem_key)
+            self.mem_key = p
+            mem_trim()
+        except OSError:
+            self.log_error()
+
+    def forget_entries(self):
+        n = len(mem_files())
+        if self.ask(f"Usunąć zapamiętane wpisy ({n})? Zapisane PDF-y zostaną, ale ich wpisów nie da się już przesuwać ani "
+                    "zmieniać jako pól.", "Usuń"):
+            for p in mem_files():
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
 
     def save_draft(self):
         self.view.commit()
@@ -3817,8 +4271,8 @@ def dark_palette():
 
 
 QSS = """
-QToolBar{border:0;padding:4px;spacing:3px;background:#23272d}
-QToolBar QToolButton{padding:6px 11px;border-radius:5px;border:0}
+QToolBar{border:0;padding:4px;spacing:2px;background:#23272d}
+QToolBar QToolButton{padding:6px 7px;border-radius:5px;border:0}
 QToolBar QToolButton:hover{background:#343b43}
 QToolBar QToolButton:checked{background:#3b6ea5;color:#fff}
 QToolBar QToolButton::menu-indicator{subcontrol-position:right center;width:9px;left:-3px}
@@ -3866,9 +4320,11 @@ def test_convert():
         p.insert_text((x, y), s, fontsize=12, fontname="A", fontfile=ff)
     scan = os.path.join(td, "skan próba.png")
     p.get_pixmap(dpi=200).save(scan)
-    for t in ("docx", "xlsx", "txt", "ocr", "pdf", "small"):
-        job = {"files": [{"path": scan, "pw": None, "stem": "wynik", "out": td}], "target": t, "merge": False,
-               "force": False, "dpi": 150, "level": "mail", "log": os.path.join(td, t + ".log")}
+    pd = os.path.join(td, "skan próba.pdf")
+    write_file(pd, image_to_pdf(scan))
+    for t in ("docx", "xlsx", "txt", "ocr", "pdf", "small", "fragment"):
+        job = {"files": [{"path": pd if t == "fragment" else scan, "pw": None, "stem": "wynik", "out": td}], "target": t, "merge": False,
+               "force": False, "dpi": 150, "level": "mail", "log": os.path.join(td, t + ".log"), "rect": [50, 120, 255, 185]}
         jp = os.path.join(td, t + ".json")
         with open(jp, "w", encoding="utf-8") as h:
             json.dump(job, h)
@@ -3876,6 +4332,9 @@ def test_convert():
                        ["--konwertuj", jp], timeout=100)
         with open(job["log"], encoding="utf-8") as h:
             log = [json.loads(x) for x in h]
+        if t == "fragment":
+            res[t] = any(x.get("note") == "Pompa zasilająca\nŁożysko główne" for x in log) or str(log[-2:])
+            continue
         done = next((x["done"][0] for x in log if "done" in x), None)
         if not done:
             res[t] = next((x.get("trace") or x["err"] for x in log if "err" in x), "brak wyniku")
@@ -3926,7 +4385,23 @@ def self_test(win, out):
     data = export_pdf(win.base, win.pages, win.images)
     t = fitz.open(stream=data, filetype="pdf")[0].get_text()
     ok = "Zażółć gęślą jaźń" in t and "Łódź ŚĆ 58-500" in t and Fonts.path("Arial", 0) is not None
+    # usuwanie, poprawianie i ponowne otwarcie zapisanego pliku
+    import shutil
+    td = tempfile.mkdtemp()
+    p = os.path.join(td, "zapis.pdf")
+    write_file(p, data)
+    win.saved_state = win.snap()
+    base, pages, _, _ = import_pdf(data)
+    win.set_document(base, pages, {}, "zapis.pdf", "", "")
+    ln = next(q for q in win.view.text(0) if "58-500" in runs_text([(q, q["chars"])]))
+    win.edit_text(0, ln, ln["chars"])
+    win.view.ed.setPlainText("Poprawiono żółć")
+    win.view.commit()
+    t2 = fitz.open(stream=export_pdf(win.base, win.pages, {}), filetype="pdf")[0].get_text()
+    edit_ok = "Poprawiono żółć" in t2 and "58-500" not in t2 and "Zażółć gęślą jaźń" in t2
+    shutil.rmtree(td, ignore_errors=True)
     conv = test_convert()
+    conv["poprawianie"] = edit_ok or ascii(t2)
     import certifi
     conv["certyfikaty"] = os.path.exists(certifi.where()) and len(ssl_context().get_ca_certs()) > 50
     ok = ok and all(v is True for v in conv.values())
